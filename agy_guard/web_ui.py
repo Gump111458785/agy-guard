@@ -19,7 +19,7 @@ import webbrowser
 from typing import Any
 
 from . import __version__
-from .cli import _hook_entry, run_doctor
+from .cli import _hook_entry, install_hook, run_doctor, uninstall_hook
 from .config_loader import (
     AUDIT_DIR_DEFAULT,
     ROOT_DIR,
@@ -157,14 +157,25 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </div>
   <div class="header-actions">
+    <span id="hook-pill" class="pill warn">未接入</span>
     <span id="status-pill" class="pill">加载中...</span>
     <span id="mode-pill" class="pill">auto_approve</span>
     <button id="toggle-pause-btn" class="danger">暂停自动放行</button>
     <button id="refresh-btn">刷新</button>
+    <button id="quit-btn" title="关闭后台控制台进程">退出</button>
   </div>
 </header>
 
 <main>
+  <div id="onboard-banner" class="card" style="display:none;border-color:rgba(56,189,248,.5);background:linear-gradient(135deg,rgba(14,165,233,.12),rgba(34,197,94,.08))">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap">
+      <div>
+        <div style="font-size:15px;font-weight:700">尚未接入 Antigravity — 一键即可启用安全自动放行</div>
+        <div class="hint" style="margin-top:4px">点击后会自动备份你现有的 <code>~/.gemini/config/hooks.json</code>，安全合并 <code>agy-guard</code>，默认使用推荐的 <b>auto_approve</b> 模式（保留 Auto 沙盒）。</div>
+      </div>
+      <button id="one-click-install-btn" class="primary" style="padding:10px 20px;font-size:14px">一键接入 Antigravity</button>
+    </div>
+  </div>
   <div class="kpis">
     <div class="kpi"><div class="label">近 7 天总调用</div><div class="val" id="kpi-total">0</div></div>
     <div class="kpi"><div class="label">自动放行 (auto_approve / allow)</div><div class="val" style="color:var(--ok)" id="kpi-allow">0</div></div>
@@ -322,11 +333,15 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
     <div class="card">
       <h2>
-        <span>全局 hooks.json 接入配置</span>
-        <button id="copy-hook-btn">复制 JSON</button>
+        <span>全局 hooks.json 接入管理</span>
+        <span class="inline" style="margin:0">
+          <button id="doctor-install-btn" class="primary">一键接入 / 更新</button>
+          <button id="doctor-uninstall-btn" class="danger">卸载接入</button>
+          <button id="copy-hook-btn">复制 JSON</button>
+        </span>
       </h2>
       <pre class="snippet" id="hook-snippet"></pre>
-      <div class="hint">推荐通过终端运行 <code>./agy-guard install</code>（会自动备份旧配置并原子合并，不会覆盖你已有的其他 Hook）。</div>
+      <div class="hint">点击“一键接入”会自动备份原有 <code>~/.gemini/config/hooks.json</code> 并原子合并，不会覆盖你已有的其他 Hook。</div>
     </div>
   </section>
 </main>
@@ -385,6 +400,14 @@ async function refreshAll() {
   const mp = document.getElementById("mode-pill");
   mp.textContent = doc.mode === "dry-run" ? `${doc.approval_mode} · DRY-RUN` : doc.approval_mode;
   mp.className = doc.mode === "dry-run" ? "pill warn" : "pill";
+
+  const hookCheck = (doc.checks || []).find(c => c.name === "hooks_json");
+  const installed = !!(hookCheck && hookCheck.ok);
+  const hp = document.getElementById("hook-pill");
+  hp.textContent = installed ? "已接入 Antigravity" : "未接入";
+  hp.className = installed ? "pill ok" : "pill warn";
+  document.getElementById("onboard-banner").style.display = installed ? "none" : "block";
+  document.getElementById("doctor-uninstall-btn").style.display = installed ? "inline-block" : "none";
 
   const dec = st.decisions || {};
   document.getElementById("kpi-total").textContent = st.total || 0;
@@ -526,6 +549,24 @@ document.getElementById("copy-hook-btn").addEventListener("click", async () => {
   toast("已复制 hooks.json 配置");
 });
 
+async function doInstall() {
+  const mode = document.getElementById("rule-approval-mode").value || "auto_approve";
+  const r = await apiPost("/api/install", { mode });
+  if (r.ok) { toast("已一键接入 Antigravity！"); refreshAll(); } else { toast("接入失败: " + (r.error || "")); }
+}
+document.getElementById("one-click-install-btn").addEventListener("click", doInstall);
+document.getElementById("doctor-install-btn").addEventListener("click", doInstall);
+document.getElementById("doctor-uninstall-btn").addEventListener("click", async () => {
+  if (!confirm("确定从 ~/.gemini/config/hooks.json 移除 agy-guard 吗？（会自动保留备份）")) return;
+  const r = await apiPost("/api/uninstall", {});
+  if (r.ok) { toast("已卸载接入（已保留备份）"); refreshAll(); } else { toast("卸载失败: " + (r.error || "")); }
+});
+document.getElementById("quit-btn").addEventListener("click", async () => {
+  if (!confirm("确定退出后台 Agy Guard 控制台进程吗？（不影响已接入的 Hook 防护）")) return;
+  await apiPost("/api/shutdown", {});
+  document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;color:#8ea0bf;font-family:var(--font)">控制台已关闭，你可以关掉此标签页。已接入的 Hook 仍会继续保护 Antigravity。</div>';
+});
+
 refreshAll();
 </script>
 </body>
@@ -533,7 +574,7 @@ refreshAll();
 """
 
 
-def make_handler(csrf_token: str, allowed_hosts: set[str]):
+def make_handler(csrf_token: str, allowed_hosts: set[str], shutdown_cb=None):
     class GuardHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             return  # quiet
@@ -684,16 +725,65 @@ def make_handler(csrf_token: str, allowed_hosts: set[str]):
                     os.remove(flag)
                 return self._send_json({"ok": True, "paused": False})
 
+            if path == "/api/install":
+                mode = str(body.get("mode") or "auto_approve")
+                if mode not in ("auto_approve", "strict-hook"):
+                    return self._send_json({"ok": False, "error": "invalid mode"}, 400)
+                ws = str(body.get("workspace") or "").strip() or None
+                try:
+                    res = install_hook(workspace=ws, mode=mode, dry_run=False)
+                    return self._send_json(res)
+                except Exception as e:
+                    return self._send_json({"ok": False, "error": str(e)}, 500)
+
+            if path == "/api/uninstall":
+                ws = str(body.get("workspace") or "").strip() or None
+                try:
+                    res = uninstall_hook(workspace=ws)
+                    return self._send_json(res)
+                except Exception as e:
+                    return self._send_json({"ok": False, "error": str(e)}, 500)
+
+            if path == "/api/shutdown":
+                import threading
+                if shutdown_cb is not None:
+                    threading.Thread(target=shutdown_cb, daemon=True).start()
+                return self._send_json({"ok": True})
+
             return self._send_json({"error": "not found"}, 404)
 
     return GuardHandler
 
 
+def _is_port_open(port: int) -> bool:
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
 def serve_ui(port: int = 17891, open_browser: bool = False) -> None:
+    url = f"http://127.0.0.1:{port}/"
+    if _is_port_open(port):
+        print(f"Agy Guard Console already running at {url}")
+        if open_browser:
+            webbrowser.open(url)
+        return
     token = secrets.token_urlsafe(24)
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), make_handler(token, allowed_hosts))
-    url = f"http://127.0.0.1:{port}/"
+    server_holder: list[http.server.ThreadingHTTPServer] = []
+
+    def _shutdown():
+        if server_holder:
+            server_holder[0].shutdown()
+
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", port),
+        make_handler(token, allowed_hosts, shutdown_cb=_shutdown),
+    )
+    server_holder.append(server)
     print(f"Agy Guard Console running at {url}  (Ctrl+C to stop)")
     print("Bound strictly to 127.0.0.1 with CSRF + Host validation.")
     if open_browser:

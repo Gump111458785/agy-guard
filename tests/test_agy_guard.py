@@ -316,6 +316,33 @@ class AgyGuardTest(unittest.TestCase):
         self.assertEqual(st_s, 200)
         self.assertTrue(json.loads(raw_s)["ok"])
 
+        # Valid POST /api/install & /api/uninstall (scoped to temp workspace)
+        st_i, _, raw_i = call_handler(
+            "POST",
+            "/api/install",
+            {"X-Guard-Token": token},
+            {"mode": "auto_approve", "workspace": self.ws},
+        )
+        self.assertEqual(st_i, 200)
+        self.assertTrue(json.loads(raw_i)["ok"])
+        hooks_path = os.path.join(self.ws, ".agents", "hooks.json")
+        self.assertTrue(os.path.exists(hooks_path))
+        st_u, _, raw_u = call_handler(
+            "POST",
+            "/api/uninstall",
+            {"X-Guard-Token": token},
+            {"workspace": self.ws},
+        )
+        self.assertEqual(st_u, 200)
+        self.assertTrue(json.loads(raw_u)["removed"])
+
+        # POST /api/install without CSRF token -> 403
+        st_csrf, _, _ = call_handler("POST", "/api/install", {}, {"mode": "auto_approve", "workspace": self.ws})
+        self.assertEqual(st_csrf, 403)
+
+        # HTML includes one-click install button
+        self.assertIn("one-click-install-btn", html)
+
     # --- 11. Workspace install / uninstall preserves other hooks
     def test_workspace_install_and_uninstall_preserves_other_hooks(self):
         agents_dir = os.path.join(self.ws, ".agents")

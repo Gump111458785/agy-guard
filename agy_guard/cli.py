@@ -265,8 +265,8 @@ def _cmd_resume(args) -> int:
     return 0
 
 
-def _cmd_install(args) -> int:
-    target = os.path.join(args.workspace, ".agents", "hooks.json") if args.workspace else GLOBAL_HOOKS_JSON
+def install_hook(workspace: str | None = None, mode: str = "auto_approve", dry_run: bool = False) -> dict[str, Any]:
+    target = os.path.join(workspace, ".agents", "hooks.json") if workspace else GLOBAL_HOOKS_JSON
     existing: dict[str, Any] = {}
     if os.path.exists(target):
         with open(target, "r", encoding="utf-8") as fh:
@@ -277,16 +277,14 @@ def _cmd_install(args) -> int:
     merged = dict(existing)
     merged[HOOK_KEY] = _hook_entry()
 
-    if args.dry_run:
-        print(f"[dry-run] Would write {target}:")
-        print(json.dumps(merged, indent=2, ensure_ascii=False))
-        return 0
+    if dry_run:
+        return {"ok": True, "dry_run": True, "path": target, "merged": merged, "mode": mode}
 
     os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+    bak = None
     if os.path.exists(target):
         bak = f"{target}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
         shutil.copy2(target, bak)
-        print(f"Backed up existing hooks.json -> {bak}")
 
     tmp = f"{target}.tmp.{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as fh:
@@ -294,28 +292,23 @@ def _cmd_install(args) -> int:
         fh.write("\n")
     os.replace(tmp, target)
 
-    # Save chosen approval_mode in user rules if specified
-    if args.mode:
+    saved_rules = None
+    if mode:
         rules = load_user_rules()
-        rules["approval_mode"] = args.mode
-        saved_path = save_user_rules(rules)
-        print(f"Set approval_mode={args.mode} in {saved_path}")
+        rules["approval_mode"] = mode
+        saved_rules = save_user_rules(rules)
 
-    print(f"Installed '{HOOK_KEY}' into {target}.")
-    print("Run `agy-guard doctor` to verify end-to-end.")
-    return 0
+    return {"ok": True, "dry_run": False, "path": target, "backup": bak, "mode": mode, "rules_path": saved_rules}
 
 
-def _cmd_uninstall(args) -> int:
-    target = os.path.join(args.workspace, ".agents", "hooks.json") if args.workspace else GLOBAL_HOOKS_JSON
+def uninstall_hook(workspace: str | None = None) -> dict[str, Any]:
+    target = os.path.join(workspace, ".agents", "hooks.json") if workspace else GLOBAL_HOOKS_JSON
     if not os.path.exists(target):
-        print(f"{target} does not exist; nothing to remove.")
-        return 0
+        return {"ok": True, "removed": False, "path": target, "message": "not found"}
     with open(target, "r", encoding="utf-8") as fh:
         existing = json.load(fh)
     if HOOK_KEY not in existing:
-        print(f"'{HOOK_KEY}' not present in {target}.")
-        return 0
+        return {"ok": True, "removed": False, "path": target, "message": f"'{HOOK_KEY}' not present"}
     bak = f"{target}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
     shutil.copy2(target, bak)
     del existing[HOOK_KEY]
@@ -324,7 +317,30 @@ def _cmd_uninstall(args) -> int:
         json.dump(existing, fh, indent=2, ensure_ascii=False)
         fh.write("\n")
     os.replace(tmp, target)
-    print(f"Removed '{HOOK_KEY}' from {target} (backup: {bak}).")
+    return {"ok": True, "removed": True, "path": target, "backup": bak}
+
+
+def _cmd_install(args) -> int:
+    res = install_hook(workspace=args.workspace, mode=args.mode, dry_run=args.dry_run)
+    if res["dry_run"]:
+        print(f"[dry-run] Would write {res['path']}:")
+        print(json.dumps(res["merged"], indent=2, ensure_ascii=False))
+        return 0
+    if res.get("backup"):
+        print(f"Backed up existing hooks.json -> {res['backup']}")
+    if res.get("rules_path"):
+        print(f"Set approval_mode={res['mode']} in {res['rules_path']}")
+    print(f"Installed '{HOOK_KEY}' into {res['path']}.")
+    print("Run `agy-guard doctor` to verify end-to-end.")
+    return 0
+
+
+def _cmd_uninstall(args) -> int:
+    res = uninstall_hook(workspace=args.workspace)
+    if not res["removed"]:
+        print(f"{res['path']}: {res.get('message', 'nothing to remove')}.")
+        return 0
+    print(f"Removed '{HOOK_KEY}' from {res['path']} (backup: {res['backup']}).")
     return 0
 
 

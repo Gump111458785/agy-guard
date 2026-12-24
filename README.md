@@ -21,38 +21,23 @@
 - `agy_guard/` — 核心策略引擎、AST 解析器、审计存储、CLI、Web 控制台
 - `tests/` — 156 条基准语料测试 + 对抗绕过测试 + macOS/新特性专项测试
 
-## 快速使用
+## 快速使用（零命令行，点两下就能用）
 
-### 1. 健康自检（不修改任何全局配置）
-```bash
-./agy-guard doctor
-```
+1. **双击打开 `Agy Guard.app`**（首次使用仓库源码可先运行一次 `./build-app.sh` 生成，不弹终端黑框，自动在浏览器打开控制台；若后台已在运行，会自动复用）。
+2. 在控制台顶部点击 **「一键接入 Antigravity」** 即可完成备份与安全合并（默认 `auto_approve` 模式，保留 Auto 沙盒）。
 
-### 2. 沙盒试测命令
-```bash
-./agy-guard check "pytest -q" --ws /path/to/project
-./agy-guard check "diskutil list" --ws /path/to/project
-./agy-guard check "curl https://example.com" --ws /path/to/project --bypass-sandbox
-```
+控制台内可以直接：**一键接入 / 卸载、暂停 / 恢复、切换模式、测试任意命令、查看审计日志、管理黑白名单、退出后台进程**。
 
-### 3. 启动本地 Web 控制台
-双击 `Start Agy Guard Console.command`，或运行：
-```bash
-./agy-guard ui --open
-```
-仅绑定 `127.0.0.1:17891`，内置随机 CSRF Token、`Host` 校验、`X-Frame-Options: DENY` 与 CSP。
+---
 
-### 4. 接入 Antigravity（先预览再安装）
-```bash
-./agy-guard install --dry-run
-./agy-guard install --mode auto_approve
-```
-安装时会自动备份原有 `~/.gemini/config/hooks.json`，仅合并 `agy-guard` 键，不覆盖你已有的其他 Hook。卸载：`./agy-guard uninstall`。
+### 可选：命令行模式（给喜欢终端的用户）
 
-### 5. 一键暂停 / 恢复
 ```bash
-./agy-guard pause   # 暂停期间默认转 ask（或 deny），仍记录审计日志
-./agy-guard resume
+./agy-guard doctor                       # 健康自检
+./agy-guard install --mode auto_approve  # 一键接入（自动备份 hooks.json）
+./agy-guard uninstall                    # 卸载接入（保留备份）
+./agy-guard check "diskutil list"        # 沙盒试测命令
+./agy-guard pause / resume               # 一键暂停 / 恢复
 ```
 
 ## 运行测试
