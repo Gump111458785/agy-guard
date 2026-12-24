@@ -1,0 +1,17 @@
+{
+  "agy-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"/ABSOLUTE/PATH/TO/agy-guard/hook.sh\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

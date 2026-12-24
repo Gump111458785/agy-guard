@@ -1,0 +1,20 @@
+# Local upstream clone (kept out of repo; see NOTICE.md)
+upstream/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# macOS
+.DS_Store
+
+# Backups & runtime state
+*.bak-*
+state/
+audit/
+.env
+.env.*
+!.env.example
+*.pem
+*.key

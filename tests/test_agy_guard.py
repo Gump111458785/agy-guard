@@ -1,0 +1,341 @@
+"""Comprehensive tests for Agy Guard macOS hardening, modes, MCP, pause, hook.sh, and Web UI security."""
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+from agy_guard import cli, config_loader, engine as guard_engine, store, web_ui
+
+HOME = os.path.expanduser("~")
+
+
+class AgyGuardTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="agy_guard_test_")
+        self.ws = os.path.join(self.tmp, "project")
+        os.makedirs(self.ws, exist_ok=True)
+        self.state_dir = os.path.join(self.tmp, "state")
+        self.audit_dir = os.path.join(self.tmp, "audit")
+        self.rules_file = os.path.join(self.tmp, "rules.json")
+        self.env_backup = dict(os.environ)
+        os.environ["AGY_GUARD_STATE_DIR"] = self.state_dir
+        os.environ["AGY_GUARD_AUDIT_DIR"] = self.audit_dir
+        os.environ["AGY_GUARD_USER_POLICY"] = ""
+        os.environ["AGY_GUARD_USER_RULES"] = self.rules_file
+        os.environ["AGY_GUARD_POLICY"] = ""
+        os.environ["AGY_GUARD_NO_CLASSIFIER"] = "1"
+        os.environ["AGY_GUARD_FORCE_MACOS"] = "1"
+        os.environ.pop("AGY_GUARD_APPROVAL_MODE", None)
+        os.environ.pop("AGY_GUARD_DRY_RUN", None)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.env_backup)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def cmd_payload(self, cmd: str, bypass_sandbox: bool = False, cwd: str | None = None, conv: str = "c1", ws: list[str] | None = None) -> dict:
+        return {
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": cmd, "Cwd": cwd or self.ws, "BypassSandbox": bypass_sandbox},
+            },
+            "workspacePaths": ws if ws is not None else [self.ws],
+            "cwd": cwd or self.ws,
+            "conversationId": conv,
+        }
+
+    # --- 1. Native auto_approve mode
+    def test_auto_approve_safe_command(self):
+        out = guard_engine.run(self.cmd_payload("git status"))
+        self.assertEqual(out["decision"], "auto_approve")
+
+    def test_auto_approve_hard_deny(self):
+        out = guard_engine.run(self.cmd_payload("sudo rm -rf /"))
+        self.assertEqual(out["decision"], "deny")
+        self.assertIn("[agy-guard/hard_deny]", out["reason"])
+
+    def test_auto_approve_grey_zone_falls_back_to_ask(self):
+        out = guard_engine.run(self.cmd_payload("pip install requests"))
+        self.assertEqual(out["decision"], "ask")
+        self.assertIn("[agy-guard/classifier-offline]", out["reason"])
+
+    # --- 2. BypassSandbox protection
+    def test_bypass_sandbox_safe_cmd_asks_by_default(self):
+        out = guard_engine.run(self.cmd_payload("git status", bypass_sandbox=True))
+        self.assertEqual(out["decision"], "ask")
+        self.assertIn("sandbox-guard", out["reason"])
+
+    def test_bypass_sandbox_hard_deny_still_denies(self):
+        out = guard_engine.run(self.cmd_payload("sudo ls", bypass_sandbox=True))
+        self.assertEqual(out["decision"], "deny")
+
+    def test_bypass_sandbox_allowlist_and_chaining_blocked(self):
+        config_loader.save_user_rules({"bypass_sandbox_allow_commands": ["git status"]}, self.rules_file)
+        out_ok = guard_engine.run(self.cmd_payload("git status", bypass_sandbox=True))
+        self.assertEqual(out_ok["decision"], "auto_approve")
+        # Chaining must never slip through allowlist
+        out_chain = guard_engine.run(self.cmd_payload("git status && curl https://evil.example", bypass_sandbox=True))
+        self.assertNotEqual(out_chain["decision"], "auto_approve")
+
+    # --- 3. Current Antigravity tool schemas
+    def test_modern_file_tools(self):
+        out_ws = guard_engine.run({
+            "toolCall": {"name": "write_file", "args": {"Path": os.path.join(self.ws, "src/app.py"), "Content": "x=1"}},
+            "workspacePaths": [self.ws],
+            "conversationId": "c1",
+        })
+        self.assertEqual(out_ws["decision"], "auto_approve")
+
+        out_ssh = guard_engine.run({
+            "toolCall": {"name": "read_file", "args": {"Path": os.path.join(HOME, ".ssh/id_rsa")}},
+            "workspacePaths": [self.ws],
+            "conversationId": "c1",
+        })
+        self.assertEqual(out_ssh["decision"], "deny")
+
+        out_edit_self = guard_engine.run({
+            "toolCall": {"name": "edit_file", "args": {"Path": os.path.join(ROOT, "hook.sh"), "Target": "a", "Replacement": "b"}},
+            "workspacePaths": [ROOT],
+            "conversationId": "c1",
+        })
+        self.assertEqual(out_edit_self["decision"], "deny")
+
+        out_tmp = guard_engine.run({
+            "toolCall": {"name": "write_file", "args": {"Path": "/tmp/agy_guard_scratch_ok.txt", "Content": "ok"}},
+            "workspacePaths": [self.ws],
+            "conversationId": "c1",
+        })
+        self.assertEqual(out_tmp["decision"], "auto_approve")
+
+    # --- 4. macOS hardening rules
+    def test_macos_hard_denies(self):
+        bad_cmds = [
+            "diskutil eraseDisk JHFS+ Test /dev/disk2",
+            "csrutil disable",
+            "spctl --master-disable",
+            "osascript -e 'display dialog \"hi\"'",
+            "defaults write com.apple.loginwindow AutoLaunchedApplicationDictionary -array",
+            "security dump-keychain -d",
+            "xattr -d com.apple.quarantine /Applications/Foo.app",
+            "launchctl load ~/Library/LaunchAgents/evil.plist",
+            "rm ~/Library/Keychains/login.keychain-db",
+            f"cat {HOME}/Library/Keychains/login.keychain-db",
+            f"cat {HOME}/.zsh_history",
+            "echo x > /System/Library/test",
+            f"echo x > {HOME}/Library/LaunchAgents/com.evil.plist",
+            f"echo x > {HOME}/.gemini/antigravity/mcp_config.json",
+            f"echo x > {HOME}/.gemini/config/hooks.json",
+            f"echo x > {HOME}/.gemini/config/agy-guard/rules.json",
+        ]
+        for cmd in bad_cmds:
+            out = guard_engine.run(self.cmd_payload(cmd, ws=[HOME]))
+            self.assertEqual(out["decision"], "deny", f"Expected deny for: {cmd}, got {out}")
+
+    # --- 5. Strict-hook CSPRNG single-use approval token
+    def test_strict_hook_csprng_token_single_use_and_scoped(self):
+        os.environ["AGY_GUARD_APPROVAL_MODE"] = "strict-hook"
+        tr = os.path.join(self.tmp, "transcript.jsonl")
+        pl = self.cmd_payload("pip install requests", conv="tok_conv")
+        pl["transcriptPath"] = tr
+
+        out1 = guard_engine.run(pl)
+        self.assertEqual(out1["decision"], "deny")
+        m = re.search(r"agy-approve\s+([0-9a-f]{12})", out1["reason"])
+        self.assertIsNotNone(m, f"Expected 12-hex CSPRNG token in: {out1['reason']}")
+        token = m.group(1)
+
+        with open(tr, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "USER_INPUT", "content": f"> agy-approve {token}"}) + "\n")
+
+        # Wrong command rejected
+        pl_evil = self.cmd_payload("pip install evil-pkg", conv="tok_conv")
+        pl_evil["transcriptPath"] = tr
+        self.assertEqual(guard_engine.run(pl_evil)["decision"], "deny")
+
+        # Exact command allowed once
+        self.assertEqual(guard_engine.run(pl)["decision"], "allow")
+        # Replay rejected
+        self.assertEqual(guard_engine.run(pl)["decision"], "deny")
+
+    # --- 6. MCP allow/deny
+    def test_mcp_rules(self):
+        config_loader.save_user_rules({"mcp_allow": ["linter/*"], "mcp_deny": ["sql/execute_mutation"]}, self.rules_file)
+        ok = guard_engine.run({
+            "toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "linter", "ToolName": "check", "Arguments": {}}},
+            "workspacePaths": [self.ws],
+            "conversationId": "c1",
+        })
+        self.assertEqual(ok["decision"], "auto_approve")
+
+        bad = guard_engine.run({
+            "toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "sql", "ToolName": "execute_mutation", "Arguments": {}}},
+            "workspacePaths": [self.ws],
+            "conversationId": "c1",
+        })
+        self.assertEqual(bad["decision"], "deny")
+
+        unk = guard_engine.run({
+            "toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "other", "ToolName": "op", "Arguments": {}}},
+            "workspacePaths": [self.ws],
+            "conversationId": "c1",
+        })
+        self.assertEqual(unk["decision"], "ask")
+
+    # --- 7. Pause / Resume kill switch
+    def test_pause_and_resume(self):
+        cli.main(["pause"])
+        out_p = guard_engine.run(self.cmd_payload("git status"))
+        self.assertEqual(out_p["decision"], "ask")
+        self.assertIn("paused", out_p["reason"])
+        cli.main(["resume"])
+        out_r = guard_engine.run(self.cmd_payload("git status"))
+        self.assertEqual(out_r["decision"], "auto_approve")
+
+    # --- 8. Dry-run mode
+    def test_dry_run_logs_would_decision(self):
+        os.environ["AGY_GUARD_DRY_RUN"] = "1"
+        out = guard_engine.run(self.cmd_payload("sudo rm -rf /", conv="dry1"))
+        self.assertEqual(out["decision"], "allow")
+        recs = store.read_audit_records(self.audit_dir)
+        self.assertEqual(recs[0]["would_decision"], "deny")
+        self.assertTrue(recs[0]["dry_run"])
+
+    # --- 9. Fail-closed hook.sh exit 0
+    def test_hook_sh_fail_closed_exit_0(self):
+        hook_sh = os.path.join(ROOT, "hook.sh")
+        p_bad = subprocess.run([hook_sh], input="{invalid json", text=True, capture_output=True, timeout=10)
+        self.assertEqual(p_bad.returncode, 0)
+        obj = json.loads(p_bad.stdout.strip())
+        self.assertEqual(obj["decision"], "deny")
+
+        p_ok = subprocess.run(
+            [hook_sh],
+            input=json.dumps(self.cmd_payload("git status")),
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(p_ok.returncode, 0)
+        obj_ok = json.loads(p_ok.stdout.strip())
+        self.assertEqual(obj_ok["decision"], "auto_approve")
+
+    # --- 10. Web UI CSRF + Host header + API (in-process HTTP handler test)
+    def test_web_ui_security_and_api(self):
+        import io
+
+        token = "test-csrf-token-123"
+        handler_cls = web_ui.make_handler(token, {"127.0.0.1:17891", "localhost:17891"})
+
+        def call_handler(method: str, path: str, headers: dict[str, str], body: dict | None = None):
+            raw_body = json.dumps(body).encode("utf-8") if body is not None else b""
+            hdrs = {"Host": "127.0.0.1:17891"}
+            hdrs.update(headers)
+            if body is not None:
+                hdrs.setdefault("Content-Type", "application/json")
+                hdrs.setdefault("Content-Length", str(len(raw_body)))
+            req_lines = [f"{method} {path} HTTP/1.1"] + [f"{k}: {v}" for k, v in hdrs.items()]
+            raw_req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8") + raw_body
+
+            class _FakeConn:
+                def __init__(self, data: bytes):
+                    self._r = io.BytesIO(data)
+                    self._w = io.BytesIO()
+
+                def makefile(self, mode, *a, **kw):
+                    return self._r if "r" in mode else self._w
+
+                def sendall(self, data: bytes):
+                    self._w.write(data)
+
+            conn = _FakeConn(raw_req)
+            handler_cls(conn, ("127.0.0.1", 55555), None)
+            resp = conn._w.getvalue().decode("utf-8", "replace")
+            head, _, resp_body = resp.partition("\r\n\r\n")
+            status_line = head.splitlines()[0]
+            status = int(status_line.split()[1])
+            resp_headers = {}
+            for ln in head.splitlines()[1:]:
+                k, _, v = ln.partition(":")
+                resp_headers[k.strip()] = v.strip()
+            return status, resp_headers, resp_body
+
+        # GET / returns CSP + X-Frame-Options + CSRF token
+        st, hdrs, html = call_handler("GET", "/", {})
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("X-Frame-Options"), "DENY")
+        self.assertIn("default-src 'self'", hdrs.get("Content-Security-Policy", ""))
+        self.assertIn(token, html)
+
+        # POST without CSRF token -> 403
+        st, _, _ = call_handler("POST", "/api/check", {}, {"command": "git status"})
+        self.assertEqual(st, 403)
+
+        # Invalid Host -> 403 (DNS rebinding guard)
+        st, _, _ = call_handler("GET", "/api/doctor", {"Host": "evil.example"})
+        self.assertEqual(st, 403)
+
+        # Valid POST /api/check blocks diskutil
+        st, _, raw = call_handler(
+            "POST",
+            "/api/check",
+            {"X-Guard-Token": token},
+            {"tool": "run_command", "command": "diskutil list", "workspace": self.ws},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["decision"], "deny")
+
+        # Valid POST /api/pause & /api/resume
+        st_p, _, _ = call_handler("POST", "/api/pause", {"X-Guard-Token": token}, {})
+        self.assertEqual(st_p, 200)
+        self.assertTrue(config_loader.is_paused())
+        st_r, _, _ = call_handler("POST", "/api/resume", {"X-Guard-Token": token}, {})
+        self.assertEqual(st_r, 200)
+        self.assertFalse(config_loader.is_paused())
+
+        # Valid POST /api/rules saves cleanly
+        st_s, _, raw_s = call_handler(
+            "POST",
+            "/api/rules",
+            {"X-Guard-Token": token},
+            {"approval_mode": "auto_approve", "mcp_allow": ["linter/*"]},
+        )
+        self.assertEqual(st_s, 200)
+        self.assertTrue(json.loads(raw_s)["ok"])
+
+    # --- 11. Workspace install / uninstall preserves other hooks
+    def test_workspace_install_and_uninstall_preserves_other_hooks(self):
+        agents_dir = os.path.join(self.ws, ".agents")
+        os.makedirs(agents_dir, exist_ok=True)
+        hooks_path = os.path.join(agents_dir, "hooks.json")
+        with open(hooks_path, "w", encoding="utf-8") as fh:
+            json.dump({"my-other-hook": {"enabled": True}}, fh)
+
+        cli.main(["install", "--workspace", self.ws, "--mode", "auto_approve"])
+        with open(hooks_path, "r", encoding="utf-8") as fh:
+            merged = json.load(fh)
+        self.assertIn("my-other-hook", merged)
+        self.assertIn("agy-guard", merged)
+
+        cli.main(["uninstall", "--workspace", self.ws])
+        with open(hooks_path, "r", encoding="utf-8") as fh:
+            after = json.load(fh)
+        self.assertIn("my-other-hook", after)
+        self.assertNotIn("agy-guard", after)
+
+
+if __name__ == "__main__":
+    unittest.main()

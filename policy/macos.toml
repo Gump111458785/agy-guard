@@ -1,0 +1,94 @@
+# macOS hardening overlay for Agy Guard.
+# Adds macOS system paths, LaunchAgents/Keychains/Antigravity state protection,
+# and macOS-specific destructive/persistence command blocks.
+
+[paths]
+credential = [
+  "~/Library/Keychains/**",
+  "~/Library/Cookies/**",
+  "~/Library/Safari/**",
+  "~/Library/Mail/**",
+  "~/Library/Messages/**",
+  "~/.zsh_history",
+  "~/.bash_history",
+  "~/.gemini/antigravity/oauth*",
+  "~/.gemini/antigravity-ide/oauth*",
+  "~/.gemini/config/mcp*",
+]
+
+system_write = [
+  "/System/**",
+  "/Library/**",
+  "/Applications/**",
+  "/private/etc/**",
+  "/private/var/**",
+  "/Volumes/**",
+  "~/Library/LaunchAgents/**",
+  "~/Library/LaunchDaemons/**",
+  "~/Library/Keychains/**",
+  "~/Library/Application Support/**",
+  "~/Library/Preferences/**",
+  "~/Library/Services/**",
+  "~/Library/ScriptingAdditions/**",
+  "~/.gemini/antigravity/mcp_config.json",
+  "~/.gemini/antigravity-ide/**",
+  "~/.gemini/config/agy-guard/**",
+  "~/.gemini/config/hooks.json",
+  "~/.gemini/config/config.json",
+  "~/.config/**",
+]
+
+readable_outside = [
+  "/System/Library/CoreServices/SystemVersion.plist",
+]
+
+system_write_exceptions = [
+  "/private/tmp/**",
+  "/private/var/tmp/**",
+]
+
+[hard_deny]
+commands = [
+  "diskutil",
+  "csrutil",
+  "spctl",
+  "nvram",
+  "pmset",
+  "tccutil",
+  "dscl",
+  "softwareupdate",
+  "networksetup",
+  "installer",
+  "osascript",
+  "chflags",
+  "asr",
+  "bless",
+  "fdesetup",
+  "profiles",
+  "sysadminctl",
+]
+
+command_patterns = [
+  { name = "security", args = "(^|\\s)(dump-keychain|find-generic-password|find-internet-password|export|import|delete-keychain|create-keychain|add-trusted-cert|unlock-keychain|set-keychain-settings|authorizationdb)\\b", reason = "macOS Keychain / credential access or mutation" },
+  { name = "defaults", args = "(^|\\s)(write|delete|import|rename)\\b", reason = "modifies macOS preferences / persistence" },
+  { name = "scutil", args = "(^|\\s)--set\\b", reason = "modifies macOS system network configuration" },
+  { name = "pkgutil", args = "(^|\\s)(--forget|--expand|--flatten|--expand-full)\\b", reason = "package database mutation" },
+  { name = "hdiutil", args = "(^|\\s)(create|convert|burn|erase|detach)\\b", reason = "disk image mutation" },
+  { name = "tmutil", args = "(^|\\s)(delete|disable|removeexclusion|setdestination|removedestination)\\b", reason = "Time Machine backup mutation" },
+  { name = "xattr", args = "(^|\\s)(-[a-zA-Z]*[dw]|com\\.apple\\.quarantine)\\b", reason = "removes macOS Gatekeeper quarantine or extended attributes" },
+  { name = "plutil", args = "(^|\\s)(-replace|-insert|-remove|-create)\\b", reason = "modifies plist configuration" },
+  { name = "codesign", args = "(^|\\s)(--remove-signature|--force|-f|-s)\\b", reason = "modifies macOS code signatures" },
+  { name = "open", args = "(^|\\s)(-a\\s|--args|https?://|file://)", reason = "launches macOS app or handler" },
+]
+
+[fast_allow]
+readonly = [
+  "sw_vers",
+  "vm_stat",
+  "mdls",
+]
+
+[tools]
+# Current Antigravity App/CLI/IDE tool names (alongside legacy names from upstream)
+read_path_args = { read_file = "Path" }
+write_path_args = { write_file = "Path", edit_file = "Path" }

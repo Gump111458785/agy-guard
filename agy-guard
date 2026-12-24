@@ -1,0 +1,11 @@
+#!/bin/sh
+DIR=$(cd "$(dirname "$0")" && pwd)
+PY=""
+if [ -n "${AGY_GUARD_PYTHON:-}" ] && command -v "$AGY_GUARD_PYTHON" >/dev/null 2>&1; then
+  PY="$AGY_GUARD_PYTHON"
+elif [ -x "$HOME/.local/bin/python3.11" ]; then
+  PY="$HOME/.local/bin/python3.11"
+elif command -v python3 >/dev/null 2>&1; then
+  PY="$(command -v python3)"
+fi
+exec env PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" "$PY" -m agy_guard.cli "$@"

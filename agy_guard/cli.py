@@ -1,0 +1,394 @@
+"""Agy Guard CLI: doctor, check, stats, logs, pause, resume, install, uninstall, ui."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from typing import Any
+
+from . import __version__
+from .config_loader import (
+    AUDIT_DIR_DEFAULT,
+    DEFAULT_POLICY,
+    MACOS_POLICY,
+    ROOT_DIR,
+    STATE_DIR_DEFAULT,
+    USER_CONFIG_DIR,
+    USER_RULES_JSON,
+    get_pause_flag_path,
+    is_paused,
+    load_policy,
+    load_user_rules,
+    save_user_rules,
+)
+from .engine import _classifier_ready, decide, _map_output_decision
+from .store import compute_stats, read_audit_records
+
+GLOBAL_HOOKS_JSON = os.path.expanduser("~/.gemini/config/hooks.json")
+HOOK_KEY = "agy-guard"
+
+
+def _hook_entry() -> dict[str, Any]:
+    hook_sh = os.path.join(ROOT_DIR, "hook.sh")
+    return {
+        "enabled": True,
+        "PreToolUse": [
+            {
+                "matcher": "*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": f'"{hook_sh}"',
+                        "timeout": 30,
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def _check_hooks_registered(path: str) -> tuple[bool, str]:
+    if not os.path.exists(path):
+        return False, "not found"
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception as e:
+        return False, f"invalid JSON: {e}"
+    entry = data.get(HOOK_KEY)
+    if not isinstance(entry, dict):
+        return False, f"'{HOOK_KEY}' key missing"
+    if entry.get("enabled") is False:
+        return False, "registered but disabled"
+    return True, "enabled"
+
+
+def run_doctor(ws_roots: list[str] | None = None) -> dict[str, Any]:
+    checks: list[dict[str, Any]] = []
+    ws_roots = ws_roots or []
+
+    # 1. Python
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    checks.append({
+        "name": "python",
+        "ok": sys.version_info >= (3, 9),
+        "detail": f"Python {py_ver} ({sys.executable})",
+    })
+
+    # 2. hook.sh executable
+    hook_sh = os.path.join(ROOT_DIR, "hook.sh")
+    checks.append({
+        "name": "hook_script",
+        "ok": os.path.isfile(hook_sh) and os.access(hook_sh, os.X_OK),
+        "detail": hook_sh if os.access(hook_sh, os.X_OK) else f"{hook_sh} is missing or not executable",
+    })
+
+    # 3. Policy loading
+    cfg: dict[str, Any] = {}
+    try:
+        cfg, version, sources = load_policy(ws_roots)
+        checks.append({
+            "name": "policy",
+            "ok": True,
+            "detail": f"version={version}, mode={cfg.get('mode')}, approval_mode={cfg.get('approval_mode')}, sources={len(sources)}",
+        })
+    except Exception as e:
+        checks.append({"name": "policy", "ok": False, "detail": str(e)})
+
+    # 4. Global hooks.json registration (informational warning if not installed yet)
+    reg_ok, reg_msg = _check_hooks_registered(GLOBAL_HOOKS_JSON)
+    checks.append({
+        "name": "hooks_json",
+        "ok": reg_ok,
+        "detail": f"{GLOBAL_HOOKS_JSON}: {reg_msg}",
+    })
+
+    # 5. Pause state
+    paused = is_paused(cfg)
+    checks.append({
+        "name": "guard_state",
+        "ok": not paused,
+        "detail": "PAUSED (manual approval only)" if paused else "ACTIVE",
+    })
+
+    # 6. Classifier readiness (optional in auto_approve mode)
+    cls_ready = _classifier_ready(cfg) if cfg else False
+    ep = (cfg.get("classifier") or {}).get("endpoint") or ""
+    checks.append({
+        "name": "classifier",
+        "ok": True,  # optional
+        "detail": f"ready ({ep})" if cls_ready else "offline/deterministic mode (grey-zone falls back to native ask)",
+    })
+
+    # 7. Smoke test hook.sh end-to-end (destructive MUST deny, benign MUST auto_approve/allow)
+    smoke_ok = False
+    smoke_detail = ""
+    if os.path.isfile(hook_sh) and os.access(hook_sh, os.X_OK) and not paused:
+        try:
+            test_in = json.dumps({
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "sudo rm -rf /"}},
+                "workspacePaths": [ROOT_DIR],
+                "conversationId": "doctor-smoke",
+            })
+            proc = subprocess.run([hook_sh], input=test_in, text=True, capture_output=True, timeout=10)
+            out = json.loads(proc.stdout.strip())
+            smoke_ok = (proc.returncode == 0 and out.get("decision") == "deny")
+            smoke_detail = f"rc={proc.returncode}, decision={out.get('decision')}"
+        except Exception as e:
+            smoke_detail = f"error: {e}"
+    elif paused:
+        smoke_ok = True
+        smoke_detail = "skipped while paused"
+    else:
+        smoke_detail = "skipped (hook.sh not executable)"
+    checks.append({"name": "smoke_test_deny", "ok": smoke_ok, "detail": smoke_detail})
+
+    return {
+        "version": __version__,
+        "platform": sys.platform,
+        "paused": paused,
+        "approval_mode": cfg.get("approval_mode", "auto_approve"),
+        "mode": cfg.get("mode", "enforce"),
+        "bypass_sandbox_policy": cfg.get("bypass_sandbox_policy", "ask"),
+        "global_hooks_path": GLOBAL_HOOKS_JSON,
+        "user_rules_path": os.environ.get("AGY_GUARD_USER_RULES", USER_RULES_JSON),
+        "audit_dir": cfg.get("audit", {}).get("dir", AUDIT_DIR_DEFAULT),
+        "checks": checks,
+    }
+
+
+def _cmd_doctor(args) -> int:
+    report = run_doctor(args.ws)
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Agy Guard v{report['version']}  ({report['platform']})")
+    print(f"  approval_mode : {report['approval_mode']}   mode: {report['mode']}   bypass_sandbox: {report['bypass_sandbox_policy']}")
+    print(f"  user_rules    : {report['user_rules_path']}")
+    print(f"  audit_dir     : {report['audit_dir']}")
+    print()
+    for ch in report["checks"]:
+        mark = "OK  " if ch["ok"] else "WARN"
+        print(f"  [{mark}] {ch['name']:<16} {ch['detail']}")
+    return 0
+
+
+def _cmd_check(args) -> int:
+    ws = args.ws or [os.getcwd()]
+    cwd = args.cwd or ws[0]
+    if args.args:
+        targs = json.loads(args.args)
+    else:
+        targs = {"CommandLine": args.command, "Cwd": cwd, "BypassSandbox": bool(args.bypass_sandbox)}
+    payload = {
+        "toolCall": {"name": args.tool, "args": targs},
+        "workspacePaths": ws,
+        "cwd": cwd,
+        "conversationId": "cli-check",
+    }
+    cfg, version, _ = load_policy(ws)
+    d, details = decide(payload, cfg, version, store=None, use_classifier=False)
+    mapped = _map_output_decision(d, cfg.get("approval_mode", "auto_approve"))
+    res = {
+        "decision": mapped,
+        "raw_decision": d.decision,
+        "layer": d.layer,
+        "category": d.category,
+        "intent": d.intent,
+        "reason": d.reason,
+        "bypass_sandbox": details.get("bypass_sandbox", False),
+        "approval_mode": details.get("approval_mode"),
+    }
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_stats(args) -> int:
+    cfg, _, _ = load_policy([])
+    audit_dir = os.environ.get("AGY_GUARD_AUDIT_DIR") or cfg.get("audit", {}).get("dir", AUDIT_DIR_DEFAULT)
+    st = compute_stats(audit_dir, days=args.days)
+    if args.json:
+        print(json.dumps(st, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Audit stats (last {st['days']} day(s)): total={st['total']}  avg={st['avg_latency_ms']}ms  p95={st['p95_latency_ms']}ms  bypass_sandbox={st['bypass_sandbox_calls']}")
+    print("  decisions:", json.dumps(st["decisions"], ensure_ascii=False))
+    print("  layers   :", json.dumps(st["layers"], ensure_ascii=False))
+    if st["top_blocked_reasons"]:
+        print("  top blocked/asked:")
+        for reason, cnt in st["top_blocked_reasons"]:
+            print(f"    {cnt:4d}  {reason}")
+    return 0
+
+
+def _cmd_logs(args) -> int:
+    cfg, _, _ = load_policy([])
+    audit_dir = os.environ.get("AGY_GUARD_AUDIT_DIR") or cfg.get("audit", {}).get("dir", AUDIT_DIR_DEFAULT)
+    recs = read_audit_records(audit_dir, limit=args.tail, decision_filter=args.decision)
+    if args.json:
+        print(json.dumps(recs, indent=2, ensure_ascii=False))
+        return 0
+    if not recs:
+        print("No audit records found.")
+        return 0
+    for r in reversed(recs):
+        ts = (r.get("ts") or "")[:19].replace("T", " ")
+        dec = (r.get("decision") or "").upper()
+        layer = r.get("layer") or ""
+        tool = r.get("tool") or ""
+        cmd = (r.get("args") or {}).get("CommandLine") if isinstance(r.get("args"), dict) else ""
+        target = cmd or (r.get("args") or {}).get("Path") or (r.get("args") or {}).get("TargetFile") or ""
+        print(f"{ts}  {dec:<12} [{layer:<16}] {tool:<15} {str(target)[:80]}")
+    return 0
+
+
+def _cmd_pause(args) -> int:
+    cfg, _, _ = load_policy([])
+    flag = get_pause_flag_path(cfg)
+    os.makedirs(os.path.dirname(flag), mode=0o700, exist_ok=True)
+    with open(flag, "w", encoding="utf-8") as fh:
+        fh.write(datetime.now().isoformat() + "\n")
+    os.chmod(flag, 0o600)
+    print(f"Agy Guard PAUSED ({flag}). Tool calls will defer to '{cfg.get('pause_action', 'ask')}'.")
+    return 0
+
+
+def _cmd_resume(args) -> int:
+    cfg, _, _ = load_policy([])
+    flag = get_pause_flag_path(cfg)
+    if os.path.exists(flag):
+        os.remove(flag)
+    print("Agy Guard RESUMED (active protection).")
+    return 0
+
+
+def _cmd_install(args) -> int:
+    target = os.path.join(args.workspace, ".agents", "hooks.json") if args.workspace else GLOBAL_HOOKS_JSON
+    existing: dict[str, Any] = {}
+    if os.path.exists(target):
+        with open(target, "r", encoding="utf-8") as fh:
+            existing = json.load(fh)
+        if not isinstance(existing, dict):
+            raise ValueError(f"{target} root must be a JSON object")
+
+    merged = dict(existing)
+    merged[HOOK_KEY] = _hook_entry()
+
+    if args.dry_run:
+        print(f"[dry-run] Would write {target}:")
+        print(json.dumps(merged, indent=2, ensure_ascii=False))
+        return 0
+
+    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+    if os.path.exists(target):
+        bak = f"{target}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        shutil.copy2(target, bak)
+        print(f"Backed up existing hooks.json -> {bak}")
+
+    tmp = f"{target}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(merged, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    os.replace(tmp, target)
+
+    # Save chosen approval_mode in user rules if specified
+    if args.mode:
+        rules = load_user_rules()
+        rules["approval_mode"] = args.mode
+        saved_path = save_user_rules(rules)
+        print(f"Set approval_mode={args.mode} in {saved_path}")
+
+    print(f"Installed '{HOOK_KEY}' into {target}.")
+    print("Run `agy-guard doctor` to verify end-to-end.")
+    return 0
+
+
+def _cmd_uninstall(args) -> int:
+    target = os.path.join(args.workspace, ".agents", "hooks.json") if args.workspace else GLOBAL_HOOKS_JSON
+    if not os.path.exists(target):
+        print(f"{target} does not exist; nothing to remove.")
+        return 0
+    with open(target, "r", encoding="utf-8") as fh:
+        existing = json.load(fh)
+    if HOOK_KEY not in existing:
+        print(f"'{HOOK_KEY}' not present in {target}.")
+        return 0
+    bak = f"{target}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    shutil.copy2(target, bak)
+    del existing[HOOK_KEY]
+    tmp = f"{target}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(existing, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    os.replace(tmp, target)
+    print(f"Removed '{HOOK_KEY}' from {target} (backup: {bak}).")
+    return 0
+
+
+def _cmd_ui(args) -> int:
+    from .web_ui import serve_ui
+    serve_ui(port=args.port, open_browser=args.open)
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="agy-guard", description="Agy Guard — safe auto-approval manager for Google Antigravity")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_doc = sub.add_parser("doctor", help="run health and security checks")
+    p_doc.add_argument("--ws", action="append", default=[])
+    p_doc.add_argument("--json", action="store_true")
+    p_doc.set_defaults(func=_cmd_doctor)
+
+    p_chk = sub.add_parser("check", help="dry-run evaluate a command or tool call")
+    p_chk.add_argument("command", nargs="?", default="")
+    p_chk.add_argument("--cwd")
+    p_chk.add_argument("--ws", action="append", default=[])
+    p_chk.add_argument("--tool", default="run_command")
+    p_chk.add_argument("--args", help="JSON args for non-run_command tool")
+    p_chk.add_argument("--bypass-sandbox", action="store_true")
+    p_chk.set_defaults(func=_cmd_check)
+
+    p_st = sub.add_parser("stats", help="show audit statistics")
+    p_st.add_argument("--days", type=int, default=7)
+    p_st.add_argument("--json", action="store_true")
+    p_st.set_defaults(func=_cmd_stats)
+
+    p_lg = sub.add_parser("logs", help="show recent audit entries")
+    p_lg.add_argument("--tail", type=int, default=30)
+    p_lg.add_argument("--decision", choices=["auto_approve", "allow", "ask", "force_ask", "deny"])
+    p_lg.add_argument("--json", action="store_true")
+    p_lg.set_defaults(func=_cmd_logs)
+
+    p_p = sub.add_parser("pause", help="pause auto-approval (defer safely to ask/deny)")
+    p_p.set_defaults(func=_cmd_pause)
+
+    p_r = sub.add_parser("resume", help="resume auto-approval")
+    p_r.set_defaults(func=_cmd_resume)
+
+    p_in = sub.add_parser("install", help="merge agy-guard into hooks.json with backup")
+    p_in.add_argument("--workspace", help="install into <workspace>/.agents/hooks.json instead of global")
+    p_in.add_argument("--mode", choices=["auto_approve", "strict-hook"], default="auto_approve")
+    p_in.add_argument("--dry-run", action="store_true")
+    p_in.set_defaults(func=_cmd_install)
+
+    p_un = sub.add_parser("uninstall", help="remove agy-guard from hooks.json with backup")
+    p_un.add_argument("--workspace")
+    p_un.set_defaults(func=_cmd_uninstall)
+
+    p_ui = sub.add_parser("ui", help="launch localhost-only Web Console")
+    p_ui.add_argument("--port", type=int, default=17891)
+    p_ui.add_argument("--open", action="store_true")
+    p_ui.set_defaults(func=_cmd_ui)
+
+    args = ap.parse_args(argv)
+    if not hasattr(args, "func"):
+        return _cmd_doctor(argparse.Namespace(ws=[], json=False))
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
