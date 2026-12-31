@@ -29,11 +29,36 @@ from .engine import _classifier_ready, decide, _map_output_decision
 from .store import compute_stats, read_audit_records
 
 GLOBAL_HOOKS_JSON = os.path.expanduser("~/.gemini/config/hooks.json")
+STABLE_RUNTIME_DIR = os.path.expanduser("~/.gemini/config/agy-guard/runtime")
 HOOK_KEY = "agy-guard"
 
 
-def _hook_entry() -> dict[str, Any]:
-    hook_sh = os.path.join(ROOT_DIR, "hook.sh")
+def _sync_runtime_if_bundled() -> str:
+    """When running inside Agy Guard.app, copy runtime into ~/.gemini/config/agy-guard/runtime
+    so moving/deleting the .app never breaks the installed Antigravity hook.
+    """
+    if ".app/Contents/Resources/" not in ROOT_DIR:
+        return ROOT_DIR
+    os.makedirs(STABLE_RUNTIME_DIR, mode=0o700, exist_ok=True)
+    for name in ("agy_guard", "policy"):
+        src = os.path.join(ROOT_DIR, name)
+        dst = os.path.join(STABLE_RUNTIME_DIR, name)
+        if os.path.isdir(src):
+            if os.path.exists(dst):
+                shutil.rmtree(dst)
+            shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    for fname in ("hook.sh", "agy-guard"):
+        src = os.path.join(ROOT_DIR, fname)
+        dst = os.path.join(STABLE_RUNTIME_DIR, fname)
+        if os.path.isfile(src):
+            shutil.copy2(src, dst)
+            os.chmod(dst, 0o755)
+    return STABLE_RUNTIME_DIR
+
+
+def _hook_entry(runtime_dir: str | None = None) -> dict[str, Any]:
+    base_dir = runtime_dir or ROOT_DIR
+    hook_sh = os.path.join(base_dir, "hook.sh")
     return {
         "enabled": True,
         "PreToolUse": [
@@ -274,8 +299,9 @@ def install_hook(workspace: str | None = None, mode: str = "auto_approve", dry_r
         if not isinstance(existing, dict):
             raise ValueError(f"{target} root must be a JSON object")
 
+    runtime_dir = _sync_runtime_if_bundled() if (not dry_run and not workspace) else ROOT_DIR
     merged = dict(existing)
-    merged[HOOK_KEY] = _hook_entry()
+    merged[HOOK_KEY] = _hook_entry(runtime_dir)
 
     if dry_run:
         return {"ok": True, "dry_run": True, "path": target, "merged": merged, "mode": mode}
@@ -346,7 +372,7 @@ def _cmd_uninstall(args) -> int:
 
 def _cmd_ui(args) -> int:
     from .web_ui import serve_ui
-    serve_ui(port=args.port, open_browser=args.open)
+    serve_ui(port=args.port, open_browser=args.open, print_ready=args.print_ready)
     return 0
 
 
@@ -398,6 +424,7 @@ def main(argv=None) -> int:
     p_ui = sub.add_parser("ui", help="launch localhost-only Web Console")
     p_ui.add_argument("--port", type=int, default=17891)
     p_ui.add_argument("--open", action="store_true")
+    p_ui.add_argument("--print-ready", action="store_true")
     p_ui.set_defaults(func=_cmd_ui)
 
     args = ap.parse_args(argv)

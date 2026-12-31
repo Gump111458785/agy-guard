@@ -349,6 +349,11 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 <script>
 const TOKEN = "__CSRF_TOKEN__";
+const IS_NATIVE = new URLSearchParams(location.search).get("native") === "1";
+if (IS_NATIVE) {
+  const qb = document.getElementById("quit-btn");
+  if (qb) qb.style.display = "none";
+}
 let paused = false;
 
 function toast(msg) {
@@ -764,28 +769,39 @@ def _is_port_open(port: int) -> bool:
         return False
 
 
-def serve_ui(port: int = 17891, open_browser: bool = False) -> None:
-    url = f"http://127.0.0.1:{port}/"
-    if _is_port_open(port):
-        print(f"Agy Guard Console already running at {url}")
+def serve_ui(port: int = 17891, open_browser: bool = False, print_ready: bool = False) -> None:
+    if port > 0 and _is_port_open(port):
+        url = f"http://127.0.0.1:{port}/"
+        if print_ready:
+            print(f"READY_URL={url}", flush=True)
+        else:
+            print(f"Agy Guard Console already running at {url}")
         if open_browser:
             webbrowser.open(url)
         return
     token = secrets.token_urlsafe(24)
-    allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
     server_holder: list[http.server.ThreadingHTTPServer] = []
 
     def _shutdown():
         if server_holder:
             server_holder[0].shutdown()
 
+    # Bind first so port=0 resolves to the actual OS-assigned port
+    allowed_hosts: set[str] = set()
     server = http.server.ThreadingHTTPServer(
         ("127.0.0.1", port),
         make_handler(token, allowed_hosts, shutdown_cb=_shutdown),
     )
+    actual_port = server.server_address[1]
+    allowed_hosts.add(f"127.0.0.1:{actual_port}")
+    allowed_hosts.add(f"localhost:{actual_port}")
     server_holder.append(server)
-    print(f"Agy Guard Console running at {url}  (Ctrl+C to stop)")
-    print("Bound strictly to 127.0.0.1 with CSRF + Host validation.")
+    url = f"http://127.0.0.1:{actual_port}/"
+    if print_ready:
+        print(f"READY_URL={url}", flush=True)
+    else:
+        print(f"Agy Guard Console running at {url}  (Ctrl+C to stop)")
+        print("Bound strictly to 127.0.0.1 with CSRF + Host validation.")
     if open_browser:
         webbrowser.open(url)
     try:
