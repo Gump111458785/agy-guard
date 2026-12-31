@@ -9,6 +9,16 @@ credential = [
   "~/Library/Safari/**",
   "~/Library/Mail/**",
   "~/Library/Messages/**",
+  "~/Library/Application Support/Google/Chrome/**",
+  "~/Library/Application Support/Arc/**",
+  "~/Library/Application Support/BraveSoftware/**",
+  "~/Library/Application Support/Microsoft Edge/**",
+  "~/Library/Application Support/Firefox/**",
+  "~/Library/Application Support/com.apple.TCC/**",
+  "~/Library/Containers/com.apple.Safari/**",
+  "~/Library/Group Containers/*.com.apple.notes/**",
+  "~/Library/HTTPStorages/**",
+  "/.vol/**",
   "~/.zsh_history",
   "~/.bash_history",
   "~/.gemini/antigravity/oauth*",
@@ -29,6 +39,14 @@ system_write = [
   "~/Library/Application Support/**",
   "~/Library/Preferences/**",
   "~/Library/Services/**",
+  "~/Library/Application Scripts/**",
+  "~/Library/Input Methods/**",
+  "~/Library/QuickLook/**",
+  "~/Library/Internet Plug-Ins/**",
+  "~/Library/Containers/**",
+  "~/Library/Group Containers/**",
+  "~/Library/Scripts/**",
+  "~/.gemini/antigravity/hooks*",
   "~/Library/ScriptingAdditions/**",
   "~/.gemini/antigravity/mcp_config.json",
   "~/.gemini/antigravity-ide/**",
@@ -66,6 +84,11 @@ commands = [
   "fdesetup",
   "profiles",
   "sysadminctl",
+  "systemsetup",
+  "kextload",
+  "kmutil",
+  "automator",
+  "shortcuts",
 ]
 
 command_patterns = [
@@ -88,7 +111,3 @@ readonly = [
   "mdls",
 ]
 
-[tools]
-# Current Antigravity App/CLI/IDE tool names (alongside legacy names from upstream)
-read_path_args = { read_file = "Path" }
-write_path_args = { write_file = "Path", edit_file = "Path" }

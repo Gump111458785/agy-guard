@@ -8,4 +8,9 @@ elif [ -x "$HOME/.local/bin/python3.11" ]; then
 elif command -v python3 >/dev/null 2>&1; then
   PY="$(command -v python3)"
 fi
-exec env PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" "$PY" -m agy_guard.cli "$@"
+if [ -z "$PY" ]; then
+  echo "agy-guard: python3 (3.9+) not found" >&2
+  exit 127
+fi
+# -I: see hook.sh. Do not import modules from whatever folder the user happens to be in.
+exec "$PY" -I -c 'import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module("agy_guard.cli", run_name="__main__", alter_sys=True)' "$DIR" "$@"

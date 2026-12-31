@@ -17,7 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
-from agy_guard import engine as guard_engine, remote, web_ui
+from agy_guard import engine as guard_engine, remote, tunnel_server, web_ui
 
 
 class RemoteTunnelTest(unittest.TestCase):
@@ -159,9 +159,10 @@ class RemoteTunnelTest(unittest.TestCase):
     def test_web_ui_tunnel_auth_and_audit_endpoint(self):
         mgr = remote.TunnelManager(lambda: 12345)
         mgr.register_test_token("gpu-box", "tunnel-tok-abc")
-        handler_cls = web_ui.make_handler("csrf-1", {"127.0.0.1:17891"}, tunnel_mgr=mgr)
+        ui_cls = web_ui.make_handler("csrf-1", {"127.0.0.1:17891"}, tunnel_mgr=mgr)
+        tunnel_cls = tunnel_server.make_tunnel_handler(mgr)
 
-        def call(method: str, path: str, headers: dict[str, str], body: dict | None = None):
+        def call(method: str, path: str, headers: dict[str, str], body: dict | None = None, via_tunnel: bool = False):
             raw_body = json.dumps(body).encode("utf-8") if body is not None else b""
             hdrs = {"Host": "127.0.0.1:17891"}
             hdrs.update(headers)
@@ -172,6 +173,9 @@ class RemoteTunnelTest(unittest.TestCase):
             raw_req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8") + raw_body
 
             class _FakeConn:
+                def settimeout(self, _):
+                    pass
+
                 def __init__(self, data: bytes):
                     self._r = io.BytesIO(data)
                     self._w = io.BytesIO()
@@ -183,33 +187,32 @@ class RemoteTunnelTest(unittest.TestCase):
                     self._w.write(data)
 
             conn = _FakeConn(raw_req)
-            handler_cls(conn, ("127.0.0.1", 55555), None)
+            (tunnel_cls if via_tunnel else ui_cls)(conn, ("127.0.0.1", 55555), None)
             head, _, resp_body = conn._w.getvalue().decode("utf-8", "replace").partition("\r\n\r\n")
             return int(head.splitlines()[0].split()[1]), resp_body
 
-        # Missing or wrong X-Tunnel-Token -> 403
-        st, _ = call("POST", "/tunnel/event", {"Host": "127.0.0.1:17921"}, {"tool": "run_command"})
-        self.assertEqual(st, 403)
-        st, _ = call("POST", "/tunnel/event", {"Host": "127.0.0.1:17921", "X-Tunnel-Token": "bad"}, {"tool": "run_command"})
-        self.assertEqual(st, 403)
+        event = {"tool": "run_command", "decision": "deny", "layer": "hard_deny", "conversation_id": "remote-1"}
+        good = {"X-Tunnel-Token": "tunnel-tok-abc"}
 
-        # Valid X-Tunnel-Token -> 200 (even with remote-port Host header!)
-        st, _ = call(
-            "POST",
-            "/tunnel/event",
-            {"Host": "127.0.0.1:17921", "X-Tunnel-Token": "tunnel-tok-abc"},
-            {"tool": "run_command", "decision": "deny", "layer": "hard_deny", "conversation_id": "remote-1"},
-        )
-        self.assertEqual(st, 200)
+        # Missing or wrong X-Tunnel-Token -> 403, valid one -> 200
+        self.assertEqual(call("POST", "/tunnel/event", {}, event, via_tunnel=True)[0], 403)
+        self.assertEqual(call("POST", "/tunnel/event", {"X-Tunnel-Token": "bad"}, event, via_tunnel=True)[0], 403)
+        self.assertEqual(call("POST", "/tunnel/event", good, event, via_tunnel=True)[0], 200)
 
-        # Local UI endpoints require CSRF for POST
-        st_no, _ = call("POST", "/api/ssh/resolve", {}, {"id": "x", "decision": "allow"})
-        self.assertEqual(st_no, 403)
+        # Nothing but /tunnel/* exists at the remote end, not even with the console's own token
+        for method, path in (("GET", "/"), ("GET", "/api/logs"), ("GET", "/api/ssh/pending"), ("POST", "/api/ssh/resolve"), ("POST", "/api/pause"), ("POST", "/api/rules")):
+            st, _ = call(method, path, {**good, "X-Guard-Token": "csrf-1"}, {} if method == "POST" else None, via_tunnel=True)
+            self.assertEqual(st, 404, path)
+        # ... and the console does not answer tunnel calls
+        self.assertEqual(call("POST", "/tunnel/event", good, event)[0], 403)
 
-        # GET /api/ssh/status returns registered tunnel
-        st_ok, raw = call("GET", "/api/ssh/status", {})
+        # Local UI endpoints require the session
+        self.assertEqual(call("POST", "/api/ssh/resolve", {}, {"id": "x", "decision": "allow"})[0], 403)
+        self.assertEqual(call("GET", "/api/ssh/status", {})[0], 401)
+        st_ok, raw = call("GET", "/api/ssh/status", {"X-Guard-Token": "csrf-1"})
         self.assertEqual(st_ok, 200)
         self.assertEqual(json.loads(raw)["tunnels"][0]["host"], "gpu-box")
+        self.assertNotIn("tunnel-tok-abc", raw)
 
     def test_thin_forwarder_script_syntax_and_offline_fail_safe(self):
         import subprocess
@@ -241,7 +244,7 @@ class RemoteTunnelTest(unittest.TestCase):
 
         mgr = remote.TunnelManager(lambda: 12345)
         mgr.register_test_token("linux-gpu", "tok-eval-999")
-        handler_cls = web_ui.make_handler("csrf-1", {"127.0.0.1:17891"}, tunnel_mgr=mgr)
+        handler_cls = tunnel_server.make_tunnel_handler(mgr)
 
         def call(path: str, headers: dict[str, str], body: dict):
             raw_body = json.dumps(body).encode("utf-8")
@@ -255,6 +258,9 @@ class RemoteTunnelTest(unittest.TestCase):
             raw_req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8") + raw_body
 
             class _FakeConn:
+                def settimeout(self, _):
+                    pass
+
                 def __init__(self, data: bytes):
                     self._r = io.BytesIO(data)
                     self._w = io.BytesIO()
@@ -271,19 +277,20 @@ class RemoteTunnelTest(unittest.TestCase):
             return int(head.splitlines()[0].split()[1]), json.loads(resp_body)
 
         hdr = {"X-Tunnel-Token": "tok-eval-999", "X-Remote-OS": "Linux"}
+        lnx_ws = "/home/ubuntu/proj"
 
         # 1. Missing token -> 403
         st_bad, _ = call("/tunnel/evaluate", {"X-Remote-OS": "Linux"}, {"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}})
         self.assertEqual(st_bad, 403)
 
         # 2. Safe command -> instant auto_approve (never queued)
-        st_ok, obj_ok = call("/tunnel/evaluate", hdr, {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status", "Cwd": self.ws}}, "workspacePaths": [self.ws], "conversationId": "lnx1"})
+        st_ok, obj_ok = call("/tunnel/evaluate", hdr, {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status", "Cwd": lnx_ws}}, "workspacePaths": [lnx_ws], "conversationId": "lnx1"})
         self.assertEqual(st_ok, 200)
         self.assertEqual(obj_ok["decision"], "auto_approve")
         self.assertEqual(mgr.list_pending(), [])
 
         # 3. Hard-deny command -> instant deny (never queued!)
-        st_dn, obj_dn = call("/tunnel/evaluate", hdr, {"toolCall": {"name": "run_command", "args": {"CommandLine": "sudo rm -rf /", "Cwd": self.ws}}, "workspacePaths": [self.ws], "conversationId": "lnx1"})
+        st_dn, obj_dn = call("/tunnel/evaluate", hdr, {"toolCall": {"name": "run_command", "args": {"CommandLine": "sudo rm -rf /", "Cwd": lnx_ws}}, "workspacePaths": [lnx_ws], "conversationId": "lnx1"})
         self.assertEqual(st_dn, 200)
         self.assertEqual(obj_dn["decision"], "deny")
         self.assertEqual(mgr.list_pending(), [])
@@ -292,7 +299,7 @@ class RemoteTunnelTest(unittest.TestCase):
         res_holder = {}
         t = threading.Thread(
             target=lambda: res_holder.update({
-                "out": call("/tunnel/evaluate", hdr, {"toolCall": {"name": "run_command", "args": {"CommandLine": "pip install torch", "Cwd": self.ws}}, "workspacePaths": [self.ws], "conversationId": "lnx1"})
+                "out": call("/tunnel/evaluate", hdr, {"toolCall": {"name": "run_command", "args": {"CommandLine": "pip install torch", "Cwd": lnx_ws}}, "workspacePaths": [lnx_ws], "conversationId": "lnx1"})
             })
         )
         t.start()
@@ -308,6 +315,44 @@ class RemoteTunnelTest(unittest.TestCase):
         # Audit log recorded with remote_host tag
         recs = st_mod.read_audit_records(self.audit_dir)
         self.assertTrue(any(r.get("remote_host") == "linux-gpu" and r.get("layer") == "remote_approval" for r in recs))
+
+    def test_tunnel_evaluate_uses_unified_classifier_when_ready(self):
+        from agy_guard import tunnel_server
+
+        mgr = remote.TunnelManager(lambda: 12345)
+        mgr.register_test_token("linux-gpu", "tok-cls")
+        body = {
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "curl https://pypi.org/simple/requests/", "Cwd": "/home/ubuntu/proj", "BypassSandbox": True}},
+            "workspacePaths": ["/home/ubuntu/proj"],
+            "conversationId": "lnx-cls",
+        }
+        with open(os.environ["AGY_GUARD_USER_RULES"], "w", encoding="utf-8") as fh:
+            json.dump({"access_profile": "relaxed", "bypass_sandbox_policy": "classify"}, fh)
+
+        with mock.patch("agy_guard.tunnel_server._classifier_ready", return_value=True), \
+             mock.patch("agy_guard.engine.llm_classify", return_value=("allow", "safe read-only fetch", {"model": "deepseek-flash"})) as m_cls:
+            res = tunnel_server.evaluate(mgr, "linux-gpu", body, "Linux", "/home/ubuntu")
+            self.assertEqual(res["decision"], "auto_approve")
+            m_cls.assert_called_once()
+            self.assertEqual(mgr.list_pending(), [])
+
+    def test_stale_tunnel_reaper_verifies_cmdline_before_killing(self):
+        # Unrelated process must NEVER be killed even if PID was recorded
+        fake_ps_unrelated = mock.Mock(returncode=0, stdout="/usr/bin/python3 my_app.py\n")
+        with mock.patch("subprocess.run", return_value=fake_ps_unrelated), \
+             mock.patch("os.kill") as m_kill:
+            self.assertFalse(remote._reap_pid_if_tunnel(99999, "cad-3-5090-fgy", 17921))
+            m_kill.assert_not_called()
+
+        # Matching ssh -R tunnel PID IS safely terminated
+        fake_ps_match = mock.Mock(
+            returncode=0,
+            stdout="/usr/bin/ssh -N -R 127.0.0.1:17921:127.0.0.1:62432 -- cad-3-5090-fgy\n",
+        )
+        with mock.patch("subprocess.run", return_value=fake_ps_match), \
+             mock.patch("os.kill", side_effect=[None, OSError("gone")]) as m_kill:
+            self.assertTrue(remote._reap_pid_if_tunnel(99998, "cad-3-5090-fgy", 17921))
+            self.assertEqual(m_kill.call_count, 2)
 
 
 if __name__ == "__main__":

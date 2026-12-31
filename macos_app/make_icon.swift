@@ -9,17 +9,10 @@ img.lockFocus()
 let rect = NSRect(x: 84, y: 84, width: 856, height: 856)
 let rounded = NSBezierPath(roundedRect: rect, xRadius: 196, yRadius: 196)
 
-// Background gradient (deep slate -> ocean tint)
-let bgGrad = NSGradient(
-    starting: NSColor(srgbRed: 0.04, green: 0.08, blue: 0.16, alpha: 1.0),
-    ending: NSColor(srgbRed: 0.06, green: 0.19, blue: 0.28, alpha: 1.0)
-)!
-bgGrad.draw(in: rounded, angle: 45)
-
-// Subtle border glow
-NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.55).setStroke()
-rounded.lineWidth = 14
-rounded.stroke()
+// Same mark as the console and the menu bar symbol: a half-filled shield on navy
+let navy = NSColor(srgbRed: 0.141, green: 0.220, blue: 0.420, alpha: 1.0)  // #24386B
+navy.setFill()
+rounded.fill()
 
 // Shield path
 let shield = NSBezierPath()
@@ -46,22 +39,21 @@ shield.curve(
 )
 shield.close()
 
-let shieldGrad = NSGradient(
-    starting: NSColor(srgbRed: 0.06, green: 0.65, blue: 0.91, alpha: 1.0),
-    ending: NSColor(srgbRed: 0.13, green: 0.77, blue: 0.37, alpha: 1.0)
-)!
-shieldGrad.draw(in: shield, angle: 135)
+NSColor.white.setFill()
+shield.fill()
 
-// Checkmark inside shield
-let check = NSBezierPath()
-check.move(to: NSPoint(x: 398, y: 505))
-check.line(to: NSPoint(x: 482, y: 418))
-check.line(to: NSPoint(x: 640, y: 600))
-check.lineWidth = 64
-check.lineCapStyle = .round
-check.lineJoinStyle = .round
-NSColor(srgbRed: 0.03, green: 0.07, blue: 0.12, alpha: 0.92).setStroke()
-check.stroke()
+// Right half open, with an even white rim
+let inner = NSBezierPath()
+inner.append(shield)
+var shrink = AffineTransform(translationByX: 512, byY: 525)
+shrink.scale(0.86)
+shrink.translate(x: -512, y: -525)
+inner.transform(using: shrink)
+NSGraphicsContext.saveGraphicsState()
+inner.addClip()
+navy.setFill()
+NSBezierPath(rect: NSRect(x: 512, y: 0, width: 512, height: 1024)).fill()
+NSGraphicsContext.restoreGraphicsState()
 
 img.unlockFocus()
 

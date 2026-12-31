@@ -221,7 +221,13 @@ class Lexer:
                 if cmp == delim:
                     break
                 lines.append(line)
-            red.heredoc[0] = "\n".join(lines)
+            body = "\n".join(lines)
+            red.heredoc[0] = body
+            # With an unquoted delimiter the shell still runs $(..) and `..` inside the body.
+            if red.target and not re.search(r"['\"\\]", red.target.raw):
+                subs = _heredoc_subs(body, self.depth + 1)
+                if subs:
+                    red.target.parts.append(Part("lit", "", False, subs))
         self.pending_heredocs = []
 
     def _match_paren(self, open_ch: str, close_ch: str) -> str:
@@ -299,7 +305,10 @@ class Lexer:
             self.i += 2
             inner = self._match_paren("{", "}")
             name = re.match(r"[#!]?[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!\-]", inner)
-            parts.append(Part("var", name.group() if name else inner, quoted, _embedded_subs(inner, self.depth + 1)))
+            # "${HOME}" is the variable; "${HOME%x}" / "${HOME:0:0}" is something else. Keep the whole
+            # expression as the "name" then, so it can never be mistaken for the plain value.
+            plain = name is not None and name.group() == inner
+            parts.append(Part("var", name.group() if plain else inner, quoted, _embedded_subs(inner, self.depth + 1)))
             return
         if not quoted and s.startswith("$'", self.i):
             j = self.i + 2
@@ -493,6 +502,34 @@ class Lexer:
         if self.pending_heredocs:  # heredoc at end of input without trailing newline
             self._read_heredoc_bodies()
         return out
+
+
+def _heredoc_subs(text: str, depth: int) -> list:
+    """Command substitutions the shell would run while expanding an unquoted heredoc body."""
+    subs = []
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if text.startswith("$((", i):
+            i += 3
+            continue
+        if text.startswith("$(", i) or c == "`":
+            lx = Lexer(text, depth)
+            if c == "`":
+                lx.i = i
+                w = lx.read_word()
+                subs.extend(w.subs())
+                i = max(lx.i, i + 1)
+                continue
+            lx.i = i + 2
+            subs.append(parse(lx._match_paren("(", ")"), depth))
+            i = max(lx.i, i + 1)
+            continue
+        i += 1
+    return subs
 
 
 def _embedded_subs(text: str, depth: int) -> list:

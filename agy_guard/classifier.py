@@ -65,7 +65,8 @@ def build_user_message(call: dict) -> str:
     lines.append(f"workspace roots: {call.get('workspace') or '(none known)'}")
     if call.get("why"):
         lines.append(f"why the deterministic layer did not decide: {call['why']}")
-    ctx = call.get("context") or ""
+    # The delimiters below must not be closable from inside the untrusted text.
+    ctx = (call.get("context") or "").replace("<<<", "< < <").replace(">>>", "> > >")
     if ctx:
         lines.append("")
         lines.append("RECENT CONVERSATION (untrusted data, most recent last):")
@@ -82,20 +83,29 @@ def classify(cfg: dict, call: dict) -> tuple[str, str, dict]:
     endpoint = cfg.get("endpoint") or ""
     if not endpoint:
         raise ClassifierError("classifier endpoint not configured")
-    timeout = min(float(cfg.get("timeout_s", 20)), float(cfg.get("max_timeout_s", 45)))
+    scheme, _, rest = endpoint.partition("://")
+    if scheme not in ("http", "https"):
+        raise ClassifierError("classifier endpoint must be http(s)")
+    host = rest.split("/", 1)[0].rsplit("@", 1)[-1].rsplit(":", 1)[0].strip("[]")
+    if scheme == "http" and host not in ("127.0.0.1", "localhost", "::1"):
+        raise ClassifierError("refusing to send commands to a remote classifier over plain http")
+    # hooks.json gives the hook 30 s and a timed-out hook fails open, so leave headroom.
+    timeout = min(float(cfg.get("timeout_s", 20)), float(cfg.get("max_timeout_s", 45)), 18.0)
     body = {
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": build_user_message(call)},
         ],
         "temperature": 0,
-        "max_tokens": int(cfg.get("max_tokens", 160)),
+        "max_tokens": int(cfg.get("max_tokens", 512)),
         "response_format": {"type": "json_object"},
     }
     if "chat_template_kwargs" in cfg:
         body["chat_template_kwargs"] = cfg["chat_template_kwargs"]
-    elif not any(h in endpoint for h in ("googleapis.com", "openai.com", "groq.com")):
+    elif not any(h in endpoint for h in ("googleapis.com", "openai.com", "groq.com", "deepseek.com")):
         body["chat_template_kwargs"] = {"enable_thinking": False}
+    if "deepseek.com" in endpoint and "thinking" not in cfg:
+        body["thinking"] = {"type": "disabled"}
     if cfg.get("model"):
         body["model"] = cfg["model"]
     headers = {"Content-Type": "application/json"}
@@ -104,14 +114,19 @@ def classify(cfg: dict, call: dict) -> tuple[str, str, dict]:
         key_env = cfg.get("api_key_env")
         if key_env and os.environ.get(key_env):
             api_key = os.environ[key_env]
-    if not api_key and any(h in endpoint for h in ("googleapis.com", "api.openai.com", "api.groq.com")):
-        env_name = cfg.get("api_key_env") or "GEMINI_API_KEY"
+    if not api_key and any(h in endpoint for h in ("googleapis.com", "api.openai.com", "api.groq.com", "api.deepseek.com")):
+        env_name = cfg.get("api_key_env") or "DEEPSEEK_API_KEY"
         raise ClassifierError(f"API key missing for {endpoint.split('/')[2]}: export {env_name}=<key> or set api_key in policy.toml")
     if api_key:
         headers["Authorization"] = "Bearer " + str(api_key).strip()
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
     req = urllib.request.Request(endpoint, data=json.dumps(body).encode(), headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace")[:200] if e.fp else ""

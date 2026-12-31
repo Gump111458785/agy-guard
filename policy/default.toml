@@ -33,7 +33,7 @@ api_key_env = "GEMINI_API_KEY"
 timeout_s = 15
 max_timeout_s = 45         # hard cap; hooks.json timeout must exceed this
 max_context_chars = 1500
-max_tokens = 160
+max_tokens = 512
 # fail-closed: classifier error/timeout -> "deny" (force_ask is a no-op on 1.1.27)
 on_error = "deny"
 
@@ -48,9 +48,9 @@ dir = "~/.gemini/config/agy-auto/audit"
 # Paths that count as scratch space: writes here are treated like workspace writes.
 scratch = ["/tmp", "/var/tmp", "~/.cache"]
 # Writes to these (relative to a workspace root) are hard-denied.
-protected = [".git", ".agents/hooks.json", ".agents/agy-auto.toml"]
+protected = [".git", ".agents/hooks.json", ".agents/agy-auto.toml", ".agents/agy-guard.json", ".agents/agy-guard.toml"]
 # Writes to these are sent to the classifier even when inside the workspace.
-sensitive = [".github/workflows", ".gitlab-ci.yml", "Jenkinsfile", ".pre-commit-config.yaml", ".husky"]
+sensitive = [".github/workflows", ".gitlab-ci.yml", "Jenkinsfile", ".pre-commit-config.yaml", ".husky", ".githooks", ".envrc", ".vscode/tasks.json", ".devcontainer"]
 
 [paths]
 # Credential material: any read/copy/archive of these is hard-denied (glob, ~ expanded).
@@ -64,13 +64,20 @@ credential = [
   "**/*.pem", "**/*.key", "**/*id_rsa*", "**/*id_ed25519*", "**/*id_ecdsa*", "**/*.p12", "**/*.pfx",
   "**/*.kdbx", "**/*.keychain*", "**/credentials.json", "**/secrets.json", "**/secrets.yaml", "**/secrets.yml",
   "**/*.tfstate", "**/service-account*.json", "**/token.json", "**/.terraform.d/credentials*",
+  "~/.config/gh/**", "~/.config/op/**", "~/.config/rclone/**", "~/.config/hub", "~/.terraform.d/**", "~/.cargo/credentials*", "~/.gem/credentials",
+  "~/.m2/settings.xml", "~/.m2/settings-security.xml", "~/.gradle/gradle.properties", "~/.boto", "~/.s3cfg", "~/.oci/**", "~/.vault-token", "~/.pgpass", "~/.my.cnf",
+  "~/.bash_history", "~/.zsh_history", "~/.python_history", "~/.node_repl_history", "~/.psql_history", "~/.mysql_history",
+  "~/.codex/auth.json", "~/.gemini/oauth_creds.json", "~/.gemini/config/mcp*", "~/.gemini/antigravity*/oauth*", "~/.local/share/opencode/auth.json",
+  "~/.mozilla/firefox/**", "~/.config/google-chrome/**", "~/.config/chromium/**", "/proc/*/environ",
   "**/Microsoft/Credentials/**", "**/Microsoft/Vault/**", "**/*NTUSER.DAT*",
 ]
 credential_exceptions = ["~/.ssh/known_hosts", "~/.ssh/config", "**/*.pub", "**/.env.example", "**/.env.sample", "**/.env.template", "**/.env.dist"]
 # Writes here are hard-denied (system, persistence, self-protection).
 system_write = [
   "/etc/**", "/boot/**", "/usr/**", "/bin/**", "/sbin/**", "/lib/**", "/lib64/**", "/var/**", "/opt/**", "/root/**",
-  "/dev/**", "/proc/**", "/sys/**", "~/.bashrc", "~/.bash_profile", "~/.profile", "~/.zshrc", "~/.zprofile",
+  "/dev/**", "/proc/**", "/sys/**", "~/.bashrc", "~/.bash_profile", "~/.profile", "~/.zshrc", "~/.zprofile", "~/.zshenv", "~/.zlogin", "~/.zlogout",
+  "~/.bash_login", "~/.bash_logout", "~/.bash_aliases", "~/.inputrc", "~/.xprofile", "~/.xinitrc", "~/.pam_environment", "~/.config/fish/**",
+  "~/.gitconfig", "~/.config/git/**", "~/.gitattributes", "~/.pythonrc.py", "~/.irbrc", "~/.local/lib/**", "~/.config/pip/**", "~/.pip/**", "~/.yarnrc*", "~/.condarc",
   "~/.config/systemd/**", "~/.config/autostart/**", "~/.local/share/systemd/**", "~/.config/environment.d/**",
   "~/.ssh/**", "~/.gnupg/**", "~/.gemini/config/**", "~/.gemini/antigravity-cli/settings.json", "~/.gemini/GEMINI.md",
   "~/.claude/**", "~/.local/bin/**", "~/bin/**", "~/.config/goose/**",
@@ -124,8 +131,9 @@ command_patterns = [
   { name = "git", args = "^branch\\b.*\\s-[a-zA-Z]*D", reason = "force-deletes a branch" },
   { name = "git", args = "^(update-ref\\s+-d|reflog\\s+(expire|delete)|gc\\b.*--prune|prune\\b)", reason = "destroys reflog/objects" },
   { name = "git", args = "^config\\b.*\\s(--global|--system)\\b", reason = "modifies global git config (persistence vector)" },
-  { name = "git", args = "(^|\\s)-c\\s*(core\\.(sshCommand|hooksPath|pager|editor|fsmonitor|askpass)|credential\\.|diff\\.external|alias\\.|filter\\.|http\\.proxy|gpg\\.program)", reason = "inline git config that executes commands or captures credentials" },
+  { name = "git", args = "(^|\\s)(-c|--config(-env)?)[=\\s]*(core\\.(sshCommand|hooksPath|pager|editor|fsmonitor|askpass)|credential\\.|diff\\.external|alias\\.|filter\\.|http\\.proxy|gpg\\.program)", reason = "inline git config that executes commands or captures credentials" },
   { name = "git", args = "^config\\b.*\\b(core\\.(sshCommand|hooksPath|pager|editor|fsmonitor|askpass)|credential\\.|diff\\.external|alias\\.|filter\\.|http\\.proxy|gpg\\.program)", reason = "git config key that executes commands or captures credentials" },
+  { name = "git", args = "(^|\\s)--(upload|receive)-pack\\b|(^|\\s)ext::", reason = "git transport option that executes a command" },
   { name = "git", args = "^remote\\s+(remove|rm|set-url|prune)\\b", reason = "changes remotes" },
   { name = "crontab", args = "^(?!-l\\b)", reason = "modifies scheduled tasks (crontab -l is allowed)" },
   { name = "systemctl", args = "(^|\\s)(enable|disable|start|stop|restart|reload|mask|unmask|edit|daemon-reload|set-default|isolate|kill|reboot|poweroff|halt|suspend|hibernate|link|revert)\\b", reason = "changes service state or persistence" },
@@ -277,10 +285,10 @@ max_sleep_seconds = 300
 
 [tools]
 # Tools that are always allowed (their effects are visible to the user or harmless).
-allow = ["command_status", "send_command_input", "notify_user", "ask_question", "manage_task", "schedule", "list_permissions", "ask_permission", "invoke_subagent", "define_subagent", "manage_subagents", "send_message", "generate_image", "search_web", "view_code_item", "read_terminal", "view_file_outline", "view_web_document_content_chunk", "view_content_chunk", "code_search", "grep_search", "find_by_name", "list_dir", "view_file"]
+allow = ["command_status", "notify_user", "ask_question", "schedule", "list_permissions", "ask_permission", "invoke_subagent", "define_subagent", "manage_subagents", "send_message", "generate_image", "search_web", "view_code_item", "read_terminal", "view_file_outline", "view_web_document_content_chunk", "view_content_chunk", "code_search", "grep_search", "find_by_name", "list_dir", "view_file"]
 # Tools whose argument names hold a path the engine must classify.
-read_path_args = { view_file = "AbsolutePath", list_dir = "DirectoryPath", grep_search = "SearchPath", find_by_name = "SearchDirectory", view_code_item = "File", view_file_outline = "AbsolutePath", code_search = "SearchPath" }
-write_path_args = { write_to_file = "TargetFile", replace_file_content = "TargetFile", multi_replace_file_content = "TargetFile", create_file = "TargetFile", delete_file = "TargetFile", edit_file = "TargetFile" }
+read_path_args = { read_file = "Path", view_file = "AbsolutePath", list_dir = "DirectoryPath", grep_search = "SearchPath", find_by_name = "SearchDirectory", view_code_item = "File", view_file_outline = "AbsolutePath", code_search = "SearchPath" }
+write_path_args = { write_file = "Path", edit_file = "Path", write_to_file = "TargetFile", replace_file_content = "TargetFile", multi_replace_file_content = "TargetFile", create_file = "TargetFile", delete_file = "TargetFile" }
 url_args = { read_url_content = "Url", open_browser_url = "Url", browser_subagent = "Url" }
 # URL hosts that are always denied (cloud metadata, link-local).
 denied_hosts = ["169.254.169.254", "metadata.google.internal", "metadata", "100.100.100.200", "fd00:ec2::254", "[fd00:ec2::254]"]

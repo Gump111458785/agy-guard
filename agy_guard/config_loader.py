@@ -28,7 +28,24 @@ WS_POLICY_RELS = (
     os.path.join(".agents", "agy-guard.toml"),
     os.path.join(".agents", "agy-auto.toml"),
 )
-WS_ALLOWED_SECTIONS = {"hard_deny", "fast_allow", "paths", "workspace", "tools"}
+# A workspace file comes with the repository (or is written by the agent), so it may only make the
+# policy stricter. Allow lists, exceptions and tool mappings are never read from it.
+WS_TIGHTEN_ONLY = {
+    "hard_deny": ("commands", "command_patterns", "raw_patterns", "network_commands"),
+    "paths": ("credential", "system_write", "device"),
+    "workspace": ("protected", "sensitive"),
+    "tools": ("denied_hosts",),
+}
+CONSOLE_STATE_DEFAULT = os.path.join(STATE_DIR_DEFAULT, "console.json")
+RULE_CHOICES = {
+    "access_profile": ("relaxed", "strict"),
+    "approval_mode": ("auto_approve", "strict-hook"),
+    "mode": ("enforce", "dry-run"),
+    "unknown_tool": ("classify", "deny", "allow"),
+    "bypass_sandbox_policy": ("ask", "deny", "classify"),
+    "pause_action": ("ask", "deny"),
+}
+RULE_LISTS = ("bypass_sandbox_allow_commands", "mcp_allow", "mcp_deny")
 USER_MUTABLE_KEYS = {
     "access_profile",
     "approval_mode",
@@ -319,6 +336,21 @@ def _default_guard_settings() -> dict[str, Any]:
     }
 
 
+def tighten_only(layer: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the parts of a workspace policy that add restrictions."""
+    out: dict[str, Any] = {}
+    for section, keys in WS_TIGHTEN_ONLY.items():
+        src = layer.get(section)
+        if not isinstance(src, dict):
+            continue
+        kept = {k: src[k] for k in keys if isinstance(src.get(k), list)}
+        if kept:
+            out[section] = kept
+    if isinstance(layer.get("mcp_deny"), list):
+        out["mcp_deny"] = [str(x) for x in layer["mcp_deny"]]
+    return out
+
+
 def load_policy(ws_roots: list[str], target_os: str | None = None) -> tuple[dict[str, Any], str, list[str]]:
     sources: list[str] = [DEFAULT_POLICY]
     cfg = load_toml_file(DEFAULT_POLICY)
@@ -356,8 +388,7 @@ def load_policy(ws_roots: list[str], target_os: str | None = None) -> tuple[dict
             p = os.path.join(ws, rel)
             if os.path.exists(p):
                 layer = load_structured_file(p)
-                filtered = {k: v for k, v in layer.items() if k in WS_ALLOWED_SECTIONS}
-                cfg = merge_policy(cfg, filtered)
+                cfg = merge_policy(cfg, tighten_only(layer))
                 sources.append(p)
 
     # Environment overrides
@@ -408,15 +439,80 @@ def load_user_rules(path: str | None = None) -> dict[str, Any]:
     return load_structured_file(target)
 
 
+def write_private_file(target: str, text: str) -> str:
+    """Atomically replace `target`; the content is never readable by other users, not even briefly."""
+    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+    tmp = f"{target}.tmp.{os.getpid()}.{os.urandom(4).hex()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def validate_user_rules(rules: dict[str, Any]) -> None:
+    """Reject values the engine could not use: a malformed file would block every tool call."""
+    for key, choices in RULE_CHOICES.items():
+        if key in rules and rules[key] not in choices:
+            raise ValueError(f"{key} 只能是 {' / '.join(choices)}")
+
+    def check_list(name: str, value: Any) -> None:
+        if not isinstance(value, list) or len(value) > 500:
+            raise ValueError(f"{name} 必须是列表，且不超过 500 项")
+        for item in value:
+            if not isinstance(item, str) or len(item) > 300 or re.search(r"[\x00-\x1f]", item):
+                raise ValueError(f"{name} 里有无效的条目")
+
+    for key in RULE_LISTS:
+        if key in rules:
+            check_list(key, rules[key])
+    for section in ("hard_deny", "fast_allow", "paths", "workspace", "tools", "classifier", "escalation"):
+        if section in rules and not isinstance(rules[section], dict):
+            raise ValueError(f"{section} 必须是对象")
+    for section, keys in (("hard_deny", ("commands",)), ("fast_allow", ("readonly", "allowed_domains"))):
+        for key in keys:
+            if key in (rules.get(section) or {}):
+                check_list(f"{section}.{key}", rules[section][key])
+
+
+def update_user_rules(patch: dict[str, Any], path: str | None = None) -> str:
+    """Apply a partial change. Keys the console does not show (paths, classifier, ...) are kept."""
+    current = load_user_rules(path)
+    for key, value in patch.items():
+        if key not in USER_MUTABLE_KEYS:
+            continue
+        if isinstance(value, dict) and isinstance(current.get(key), dict):
+            current[key] = {**current[key], **value}
+        else:
+            current[key] = value
+    return save_user_rules(current, path)
+
+
 def save_user_rules(rules: dict[str, Any], path: str | None = None) -> str:
-    """Safely save user rules JSON with atomic replace and 0600 permissions."""
+    """Validate and save user rules JSON with atomic replace and 0600 permissions."""
     target = path or os.environ.get("AGY_GUARD_USER_RULES", USER_RULES_JSON)
     filtered = {k: v for k, v in rules.items() if k in USER_MUTABLE_KEYS}
-    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
-    tmp = f"{target}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(filtered, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, target)
-    return target
+    validate_user_rules(filtered)
+    return write_private_file(target, json.dumps(filtered, indent=2, ensure_ascii=False) + "\n")
+
+
+# --------------------------------------------------------------------------- running console
+def console_state_path() -> str:
+    state_dir = os.environ.get("AGY_GUARD_STATE_DIR") or os.environ.get("AGY_AUTO_STATE_DIR")
+    return os.path.join(os.path.expanduser(state_dir), "console.json") if state_dir else CONSOLE_STATE_DEFAULT
+
+
+def read_console_state() -> dict[str, Any]:
+    try:
+        with open(console_state_path(), "r", encoding="utf-8") as fh:
+            obj = json.load(fh)
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError):
+        return {}

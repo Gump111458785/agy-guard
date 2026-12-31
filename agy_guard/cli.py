@@ -5,25 +5,27 @@ import argparse
 import json
 import os
 import shutil
+import shlex
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from typing import Any
 
 from . import __version__
 from .config_loader import (
     AUDIT_DIR_DEFAULT,
-    DEFAULT_POLICY,
-    MACOS_POLICY,
     ROOT_DIR,
-    STATE_DIR_DEFAULT,
     USER_CONFIG_DIR,
     USER_RULES_JSON,
     get_pause_flag_path,
+    WS_POLICY_RELS,
     is_paused,
     load_policy,
-    load_user_rules,
-    save_user_rules,
+    load_structured_file,
+    tighten_only,
+    update_user_rules,
+    write_private_file,
 )
 from .engine import _classifier_ready, decide, _map_output_decision
 from .store import compute_stats, read_audit_records
@@ -39,20 +41,22 @@ def _sync_runtime_if_bundled() -> str:
     """
     if ".app/Contents/Resources/" not in ROOT_DIR:
         return ROOT_DIR
-    os.makedirs(STABLE_RUNTIME_DIR, mode=0o700, exist_ok=True)
+    # Build the new copy next to the old one, then swap. While files are missing the hook cannot
+    # run, and Antigravity treats a hook that cannot run as "no objection".
+    parent = os.path.dirname(STABLE_RUNTIME_DIR)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    fresh = tempfile.mkdtemp(prefix="runtime.new-", dir=parent)
     for name in ("agy_guard", "policy"):
-        src = os.path.join(ROOT_DIR, name)
-        dst = os.path.join(STABLE_RUNTIME_DIR, name)
-        if os.path.isdir(src):
-            if os.path.exists(dst):
-                shutil.rmtree(dst)
-            shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(os.path.join(ROOT_DIR, name), os.path.join(fresh, name), ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     for fname in ("hook.sh", "agy-guard"):
-        src = os.path.join(ROOT_DIR, fname)
-        dst = os.path.join(STABLE_RUNTIME_DIR, fname)
-        if os.path.isfile(src):
-            shutil.copy2(src, dst)
-            os.chmod(dst, 0o755)
+        dst = os.path.join(fresh, fname)
+        shutil.copy2(os.path.join(ROOT_DIR, fname), dst)
+        os.chmod(dst, 0o755)
+    old = f"{fresh}.old"
+    if os.path.exists(STABLE_RUNTIME_DIR):
+        os.rename(STABLE_RUNTIME_DIR, old)
+    os.rename(fresh, STABLE_RUNTIME_DIR)
+    shutil.rmtree(old, ignore_errors=True)
     return STABLE_RUNTIME_DIR
 
 
@@ -89,6 +93,14 @@ def _check_hooks_registered(path: str) -> tuple[bool, str]:
         return False, f"'{HOOK_KEY}' key missing"
     if entry.get("enabled") is False:
         return False, "registered but disabled"
+    # A registered hook whose script is gone fails open, silently. Look at what it actually points to.
+    try:
+        command = entry["PreToolUse"][0]["hooks"][0]["command"]
+        script = shlex.split(command)[0]
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+        return False, "entry has no usable PreToolUse command; reinstall"
+    if not os.path.isfile(script) or not os.access(script, os.X_OK):
+        return False, f"hook script is missing or not executable ({script}); every call would pass unchecked, reinstall"
     return True, "enabled"
 
 
@@ -159,7 +171,10 @@ def run_doctor(ws_roots: list[str] | None = None) -> dict[str, Any]:
                 "workspacePaths": [ROOT_DIR],
                 "conversationId": "doctor-smoke",
             })
-            proc = subprocess.run([hook_sh], input=test_in, text=True, capture_output=True, timeout=10)
+            # Scratch state: the self-test must not show up in the user's audit log or statistics.
+            with tempfile.TemporaryDirectory(prefix="agy_guard_doctor_") as scratch:
+                env = dict(os.environ, AGY_GUARD_STATE_DIR=os.path.join(scratch, "state"), AGY_GUARD_AUDIT_DIR=os.path.join(scratch, "audit"), AGY_GUARD_NO_TUNNEL="1")
+                proc = subprocess.run([hook_sh], input=test_in, text=True, capture_output=True, timeout=10, env=env)
             out = json.loads(proc.stdout.strip())
             smoke_ok = (proc.returncode == 0 and out.get("decision") == "deny")
             smoke_detail = f"rc={proc.returncode}, decision={out.get('decision')}"
@@ -171,6 +186,36 @@ def run_doctor(ws_roots: list[str] | None = None) -> dict[str, Any]:
     else:
         smoke_detail = "skipped (hook.sh not executable)"
     checks.append({"name": "smoke_test_deny", "ok": smoke_ok, "detail": smoke_detail})
+
+    # 8. Files that decide what is allowed must belong to the user alone
+    loose = []
+    for path in (USER_CONFIG_DIR, os.environ.get("AGY_GUARD_USER_RULES", USER_RULES_JSON), GLOBAL_HOOKS_JSON, ROOT_DIR, hook_sh):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if st.st_mode & 0o022 or (hasattr(os, "getuid") and st.st_uid not in (0, os.getuid())):
+            loose.append(path)
+    checks.append({
+        "name": "file_permissions",
+        "ok": not loose,
+        "detail": "only you can change the guard's files" if not loose else "writable by other users: " + ", ".join(loose),
+    })
+
+    # 9. Workspace policy files may only tighten
+    ignored = []
+    for ws in ws_roots:
+        for rel in WS_POLICY_RELS:
+            p = os.path.join(ws, rel)
+            try:
+                layer = load_structured_file(p) if os.path.exists(p) else {}
+            except Exception:
+                continue
+            kept = tighten_only(layer)
+            if any(k not in kept or (isinstance(v, dict) and set(v) - set(kept[k])) for k, v in layer.items()):
+                ignored.append(p)
+    if ignored:
+        checks.append({"name": "workspace_policy", "ok": False, "detail": "loosening rules ignored in " + ", ".join(ignored)})
 
     return {
         "version": __version__,
@@ -273,10 +318,7 @@ def _cmd_logs(args) -> int:
 def _cmd_pause(args) -> int:
     cfg, _, _ = load_policy([])
     flag = get_pause_flag_path(cfg)
-    os.makedirs(os.path.dirname(flag), mode=0o700, exist_ok=True)
-    with open(flag, "w", encoding="utf-8") as fh:
-        fh.write(datetime.now().isoformat() + "\n")
-    os.chmod(flag, 0o600)
+    write_private_file(flag, datetime.now().isoformat() + "\n")
     print(f"Agy Guard PAUSED ({flag}). Tool calls will defer to '{cfg.get('pause_action', 'ask')}'.")
     return 0
 
@@ -312,17 +354,11 @@ def install_hook(workspace: str | None = None, mode: str = "auto_approve", dry_r
         bak = f"{target}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
         shutil.copy2(target, bak)
 
-    tmp = f"{target}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(merged, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
-    os.replace(tmp, target)
+    write_private_file(target, json.dumps(merged, indent=2, ensure_ascii=False) + "\n")
 
     saved_rules = None
     if mode:
-        rules = load_user_rules()
-        rules["approval_mode"] = mode
-        saved_rules = save_user_rules(rules)
+        saved_rules = update_user_rules({"approval_mode": mode})
 
     return {"ok": True, "dry_run": False, "path": target, "backup": bak, "mode": mode, "rules_path": saved_rules}
 
@@ -338,11 +374,7 @@ def uninstall_hook(workspace: str | None = None) -> dict[str, Any]:
     bak = f"{target}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
     shutil.copy2(target, bak)
     del existing[HOOK_KEY]
-    tmp = f"{target}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(existing, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
-    os.replace(tmp, target)
+    write_private_file(target, json.dumps(existing, indent=2, ensure_ascii=False) + "\n")
     return {"ok": True, "removed": True, "path": target, "backup": bak}
 
 

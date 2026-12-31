@@ -9,4 +9,4 @@ Built on the MIT-licensed policy engine from onkarbadve/agy-auto, enhanced with:
 - Localhost-only secured Web Console + CLI (`doctor`, `check`, `stats`, `logs`, `install`)
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"

@@ -6,26 +6,29 @@ LLM classifier (or denies if that fails).
 """
 from __future__ import annotations
 
-import json
+import ipaddress
 import os
 import re
+import socket
 import sys
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass
 
 from .paths import (
-    HOME,
     PathPolicy,
     expand,
+    expand_braces,
     glob_to_regex,
+    home,
     is_allowed_system_read,
+    is_local_target,
     is_protected_state_path,
-    is_within,
     normalize_policy_path,
     resolve,
     strip_glob,
 )
-from .shparse import Compound, ParseError, Pipeline, Script, Simple, Word, parse
+from .shparse import Compound, ParseError, Script, Simple, Word, parse
 
 
 def canonical_command_name(word: str) -> str:
@@ -61,8 +64,151 @@ DELETERS = {"rm", "unlink", "rmdir", "shred", "srm", "wipe", "trash", "trash-put
 COPY_LIKE = {"cp", "mv", "install", "ln", "rsync", "scp", "copy", "xcopy", "robocopy", "move"}
 CURL_DATA = {"-d", "--data", "--data-raw", "--data-binary", "--data-ascii", "--data-urlencode", "-F", "--form", "--form-string", "-T", "--upload-file", "--json"}
 CURL_DATA_PREFIX = ("--data", "--form", "--upload-file=", "--json=")
+# curl options that take a value, so "-sFfile=@x" and "-T./x" can be read the way curl reads them.
+CURL_SHORT_WITH_VALUE = set("AbcCdDeEFHKmoPQrtTuUwxXyYz")
+CURL_LONG_DATA = ("--data", "--form", "--json", "--url-query")
+# Wrapper options that consume the next word (otherwise "caffeinate -t 10 sudo x" hides sudo).
+WRAPPER_VALUE_OPTS = {
+    "nice": {"-n", "--adjustment"}, "ionice": {"-c", "-n", "-p", "-P", "-u"}, "chrt": {"-T", "-P", "-D"},
+    "taskset": set(), "stdbuf": {"-i", "-o", "-e"}, "strace": {"-e", "-o", "-p", "-s", "-u", "-E", "-a", "-O", "-S", "-P", "-I", "-b"},
+    "ltrace": {"-e", "-o", "-p", "-s", "-u", "-n", "-a", "-l"}, "exec": {"-a"}, "caffeinate": {"-t", "-w"}, "time": {"-f", "-o"},
+}
+# Programs whose arguments are themselves a command line.
+RUNNERS = {
+    "watch", "script", "tmux", "screen", "parallel", "xcrun", "arch", "poetry", "pipenv", "uv", "pnpm", "conda", "mamba", "micromamba",
+    "rye", "hatch", "bundle", "direnv", "dotenv", "entr", "systemd-run", "setpriv", "runuser", "firejail", "bwrap", "proxychains",
+    "proxychains4", "torsocks", "unbuffer", "dbus-run-session", "xvfb-run", "ssh-agent", "cpulimit", "numactl", "doppler", "op",
+}
+# Names that are never an innocent argument to a runner (unlike "format", "init", "batch", ...).
+PRIVILEGED = {
+    "sudo", "su", "doas", "pkexec", "run0", "gsudo", "mkfs", "fdisk", "parted", "wipefs", "shutdown", "reboot", "poweroff", "halt",
+    "visudo", "launchctl", "osascript", "diskutil", "csrutil", "spctl", "nvram", "tccutil", "dscl", "sysadminctl", "fdesetup",
+}
+FILE_READERS = {
+    "cat", "head", "tail", "less", "more", "bat", "tac", "nl", "strings", "xxd", "od", "hexdump", "base64", "base32", "awk", "gawk", "mawk",
+    "sed", "cut", "sort", "uniq", "paste", "jq", "yq", "cp", "mv", "ln", "install", "tar", "zip", "gzip", "dd", "tee", "open", "source", ".",
+    "grep", "egrep", "fgrep", "rg", "ag", "ack", "python", "python3", "node", "perl", "ruby", "php", "sqlite3", "openssl", "gpg", "curl", "wget",
+    "scp", "rsync", "ditto", "pbcopy", "xargs", "diff", "cmp", "vim", "vi", "nano", "ed",
+}
+RECURSIVE_READERS = {"rg", "ag", "ack"}
+TRANSFER_CLIENTS = {"nc", "ncat", "netcat", "socat", "telnet", "ftp", "lftp", "sftp", "tftp"}
+EXEC_CALL = re.compile(r"(?i)\b(system|popen|subprocess|child_process|exec\w*|spawn\w*|posix_spawn|shell_exec|passthru|proc_open|Runtime\.getRuntime|do shell script|\|\s*getline)\b|`")
+OBFUSCATED = re.compile(r"(?<![.\w])(exec|eval|compile|__import__)\s*\(|\b(b64decode|b32decode|a85decode|unhexlify|fromhex|atob|decode64|unpack)\b|codecs\.decode|marshal\.|fromCharCode|\bchr\([^)]*\)\s*[+.,]\s*chr\(|Buffer\.from\([^)]*(base64|hex)")
+STRING_LITERAL = re.compile(r"(?s)(\"\"\"|\'\'\'|[\"'`])((?:\\.|(?!\1).){1,2000}?)\1")
+QUOTE_OPERATOR = re.compile(r"(?s)(?:\b(?:q|qq|qx)|%[qQxwW]?)\s*([({\[<|/!])(.{1,2000}?)[)}\]>|/!]")
+PRIVILEGED_WORD = re.compile(r"(?<![\w./-])(sudo|doas|pkexec|osascript|launchctl|diskutil|csrutil|spctl|mkfs|visudo)(?![\w=-])")
+EVAL_FLAGS = {"php": ("-r",), "deno": ("eval",), "osascript": ("-e",), "Rscript": ("-e",), "expect": ("-c",)}
+SCRIPT_SCAN_LIMIT = 256 * 1024
+# Categories that need a real person every time: Antigravity's plain "ask" is skipped once the user
+# has ever clicked "Always Allow", so these are emitted as "force_ask".
+FORCE_ASK_CATEGORIES = {
+    "bypass-sandbox", "sensitive-write", "outbound-data", "credential-sweep", "opaque-script", "opaque-code", "computed-path",
+    "outside-delete", "stdin-input", "unverified-path",
+}
 GH_READONLY = ["pr list", "pr view", "pr status", "pr checks", "pr diff", "issue list", "issue view", "issue status", "repo view", "run list", "run view", "release list", "release view", "auth status", "status", "--version", "search", "api", "gist view", "label list", "workflow list", "workflow view", "browse --no-browser"]
+PATH_ARG_NAMES = {"path", "filepath", "absolutepath", "targetfile", "targetpath", "file", "filename", "directorypath", "directory", "searchpath", "searchdirectory", "dir", "newpath", "destination"}
 WRITE_REDIRECT_SAFE = {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "NUL", "nul", "nul:"}
+
+
+# --------------------------------------------------------------------------- host and argument helpers
+METADATA_RE = re.compile(r"(?i)(?<![\d.])169[.-]254[.-](?:169[.-]254|170[.-]2)(?![\d])|metadata\.google\.internal|(?<![\d.])100\.100\.100\.200(?!\d)|fd00:ec2::254")
+CONSOLE_CONTEXT = re.compile(r"(?i)localhost|127\.|0\.0\.0\.0|::1|::ffff|0x7f|2130706433|curl|wget|\bnc\b|ncat|telnet|socat|socket|https?|connect|urlopen|fetch|/dev/tcp|open_connection")
+URL_CLIENTS = {"curl", "curlie", "wget", "http", "https", "httpie", "xh", "aria2c", "nc", "ncat", "netcat", "telnet", "websocat", "wscat"}
+CREDENTIAL_BASENAMES = (".env", ".env.local", ".netrc", ".npmrc", ".pypirc", ".git-credentials", "id_rsa", "id_ed25519", "server.pem", "server.key", "credentials", "credentials.json", "secrets.json", "secrets.yaml", "secrets.yml", "token.json", "terraform.tfstate", "store.p12", "store.pfx", "vault.kdbx", "service-account.json", "login.keychain-db")
+RUNNER_SUBCOMMANDS = {
+    "poetry": {"run"}, "pipenv": {"run"}, "uv": {"run"}, "pnpm": {"exec", "dlx"}, "conda": {"run"}, "mamba": {"run"}, "micromamba": {"run"},
+    "rye": {"run"}, "hatch": {"run"}, "bundle": {"exec"}, "direnv": {"exec"}, "op": {"run"}, "doppler": {"run"},
+}
+SCRIPT_DENY_CATEGORIES = {
+    "denied-command", "credential-read", "credential-write", "gate-internal-read", "system-write", "pipe-to-shell", "exfil", "raw-pattern",
+    "url-metadata", "self-protection", "container-escape", "device-write", "pattern",
+}
+
+
+def _seg_match(pattern: str, name: str) -> bool:
+    import fnmatch
+    if pattern[:1] in ("*", "?", "[") and name.startswith("."):
+        return False
+    return fnmatch.fnmatchcase(name, pattern.casefold().replace("[^", "[!"))
+
+
+def is_home_relative(text: str) -> bool:
+    return bool(re.match(r"^/?\.[A-Za-z]|^/?Library/", text))
+
+
+def normalize_host(host: str) -> str:
+    """One spelling per address: 0x7f.1, 2130706433, [::ffff:127.0.0.1] and "localhost." all collapse."""
+    h = unicodedata.normalize("NFKC", urllib.parse.unquote(host or "")).strip().strip("[]").rstrip(".").lower()
+    h = h.split("%", 1)[0]
+    if re.fullmatch(r"(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+)){0,3}", h):
+        try:
+            return socket.inet_ntoa(socket.inet_aton(h))
+        except OSError:
+            return h
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return h
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return str(mapped or ip)
+
+
+def url_host(url: str) -> str:
+    u = url.strip().strip("'\"")
+    try:
+        return urllib.parse.urlsplit(u if "://" in u else "http://" + u).hostname or ""
+    except ValueError:
+        return ""
+
+
+def is_loopback_host(host: str) -> bool:
+    h = normalize_host(host)
+    if h == "localhost" or h.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_unspecified
+
+
+def curl_options(toks: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    """Split curl arguments the way curl does, including clusters such as -sSFfile=@x."""
+    opts: list[tuple[str, str]] = []
+    urls: list[str] = []
+    i = 0
+    long_flags = ("--silent", "--show-error", "--location", "--fail", "--insecure", "--include", "--head", "--compressed", "--verbose",
+                  "--globoff", "--get", "--remote-name", "--no-", "--http", "--ipv", "--create-dirs", "--progress-bar", "--parallel", "--ssl", "--tls", "--location-trusted", "--fail-with-body", "--raw", "--netrc")
+    while i < len(toks):
+        t = toks[i]
+        i += 1
+        if t.startswith("--") and len(t) > 2:
+            if "=" in t:
+                name, val = t.split("=", 1)
+            elif t.startswith(long_flags) and not t.startswith(("--netrc-file", "--head" + "er")):
+                name, val = t, ""
+            else:
+                name, val = t, toks[i] if i < len(toks) else ""
+                i += 1
+            if name == "--url":
+                urls.append(val)
+            opts.append((name, val))
+        elif t.startswith("-") and len(t) > 1:
+            j = 1
+            while j < len(t):
+                ch = t[j]
+                if ch in CURL_SHORT_WITH_VALUE:
+                    val = t[j + 1:]
+                    if not val and i < len(toks):
+                        val = toks[i]
+                        i += 1
+                    opts.append(("-" + ch, val))
+                    break
+                opts.append(("-" + ch, ""))
+                j += 1
+        else:
+            urls.append(t)
+    return opts, urls
 
 
 class Engine:
@@ -73,7 +219,7 @@ class Engine:
         self.tools = cfg.get("tools", {})
         self.pp = PathPolicy(cfg, ws_roots)
         self.ws_roots = self.pp.ws_roots
-        self.env = {k: v for k, v in (("HOME", HOME), ("PWD", None), ("USER", os.environ.get("USER", "")), ("LOGNAME", os.environ.get("USER", "")), ("SHELL", "/bin/bash"), ("TERM", "xterm"), ("LANG", "C"), ("LC_ALL", "C"), ("PATH", os.environ.get("PATH", "")), ("HOSTNAME", ""), ("TMPDIR", "/tmp"), ("EDITOR", ""), ("PAGER", ""), ("OLDPWD", None)) if k in set(self.fa.get("env_whitelist", [])) and v is not None}
+        self.env = {k: v for k, v in (("HOME", home()), ("PWD", None), ("USER", os.environ.get("USER", "")), ("LOGNAME", os.environ.get("USER", "")), ("SHELL", "/bin/bash"), ("TERM", "xterm"), ("LANG", "C"), ("LC_ALL", "C"), ("PATH", os.environ.get("PATH", "")), ("HOSTNAME", ""), ("TMPDIR", "/tmp"), ("EDITOR", ""), ("PAGER", ""), ("OLDPWD", None)) if k in set(self.fa.get("env_whitelist", [])) and v is not None}
         self.deny_cmds = set(self.hd.get("commands", []))
         self.patterns = [(p["name"], re.compile(p["args"]) if p.get("args") else None, p.get("reason", ""), p.get("scope", "")) for p in self.hd.get("command_patterns", [])]
         self.raw_patterns = [(re.compile(p["pattern"]), p.get("reason", "")) for p in self.hd.get("raw_patterns", [])]
@@ -83,7 +229,11 @@ class Engine:
         self.key_consumers = set(self.hd.get("key_consumers", []))
         self.readonly = set(self.fa.get("readonly", []))
         self.allowed_domains = [d.lower() for d in self.fa.get("allowed_domains", [])]
-        from .paths import glob_to_regex
+        # Findings that are not a hard deny but must reach a person, even in the relaxed profile.
+        self._soft: list[tuple[str, str]] = []
+        self._written: set[str] = set()
+        self._scanning = 0
+        self.console_ports = {17891} | {int(x) for x in cfg.get("_console_ports", []) if isinstance(x, int)}
         self.readable_outside = [glob_to_regex(p) for p in cfg.get("paths", {}).get("readable_outside", [])]
 
     # ------------------------------------------------------------------ helpers
@@ -103,6 +253,10 @@ class Engine:
                 return norm, self.pp.classify(norm)
             return None, {"unresolved"}
         return r, self.pp.classify(r)
+
+    def _flag(self, reason: str, category: str) -> None:
+        if (reason, category) not in self._soft:
+            self._soft.append((reason, category))
 
     @staticmethod
     def _basename(name: str) -> str:
@@ -151,6 +305,11 @@ class Engine:
 
     # ------------------------------------------------------------------ entry points
     def decide_command(self, cmdline: str, cwd: str | None) -> Decision:
+        self._soft = []
+        self._written = set()
+        d = self._console_reference(cmdline)
+        if d:
+            return d
         for rx, reason in self.raw_patterns:
             if rx.search(cmdline):
                 return deny(f"{reason}", "raw-pattern", "raw")
@@ -165,6 +324,7 @@ class Engine:
             self._walk(script, {"cwd": cwd}, entries, 0)
         except ParseError as e:
             return deny(f"nested command could not be parsed safely ({e})", "unparseable", "unparseable")
+        self._collect_writes(entries)
         for e in entries:
             d = self._hard_check(e)
             if d:
@@ -176,6 +336,9 @@ class Engine:
             if s is not None and s.name and self._basename(s.name) not in names:
                 names.append(self._basename(s.name))
         sig = "+".join(names[:4]) or "?"
+        if self._soft:
+            reason, category = self._soft[0]
+            return classify(reason, category, sig)
         if script.complex:
             return classify("control flow / function definitions are never fast-allowed", "complex", sig)
         if any(pl.background for pl in script.pipelines()):
@@ -201,9 +364,41 @@ class Engine:
                 return True
         return False
 
-    def _decide_mcp(self, server: str, tool_name: str) -> Decision | None:
+    def _guarded_values(self, value, depth: int = 0) -> Decision | None:
+        """Credential or gate paths handed to an MCP tool, however deeply nested."""
+        if depth > 6:
+            return None
+        if isinstance(value, dict):
+            value = list(value.values())
+        if isinstance(value, list):
+            for v in value[:200]:
+                d = self._guarded_values(v, depth + 1)
+                if d:
+                    return d
+            return None
+        if isinstance(value, str) and 0 < len(value) <= 4096 and "\n" not in value and re.match(r"^(file:|~|/|\.)", value.strip()):
+            for p in self._token_paths(value.strip()):
+                d = self._path_problem(p, self.ws_roots[0] if self.ws_roots else None, False, "mcp")
+                if d:
+                    return d
+        return None
+
+    def _decide_mcp(self, server: str, tool_name: str, args=None, eager: bool = False) -> Decision | None:
         if not server and not tool_name:
             return None
+        d = self._guarded_values(args)
+        if d:
+            return d
+        if eager:
+            # mcp_<server>_<tool>: where the server name ends is ambiguous, so compare flattened names.
+            flat = lambda v: re.sub(r"[-/.\s]+", "_", str(v).strip().lower())  # noqa: E731
+            name = flat(tool_name)
+            hit = lambda pats: any(p and (name == p or (p.endswith("*") and name.startswith(p[:-1]))) for p in map(flat, pats))  # noqa: E731
+            if hit(self.cfg.get("mcp_deny") or []):
+                return deny(f"MCP tool '{tool_name}' is denied by policy", "mcp-deny", f"mcp:{tool_name}")
+            if hit(self.cfg.get("mcp_allow") or []):
+                return Decision("allow", "fast_allow", f"MCP tool '{tool_name}' is allowlisted")
+            return classify(f"MCP tool '{tool_name}' has no explicit allow rule", "mcp-unmatched", f"mcp:{tool_name}")
         spec = f"{server}/{tool_name}" if server else tool_name
         mcp_deny = list(self.cfg.get("mcp_deny") or [])
         mcp_allow = list(self.cfg.get("mcp_allow") or [])
@@ -219,48 +414,36 @@ class Engine:
         write_args = tcfg.get("write_path_args", {})
         url_args = tcfg.get("url_args", {})
         cwd_fallback = cwd_hint or (self.ws_roots[0] if self.ws_roots else None)
-        if name == "call_mcp_tool":
+        if name in ("call_mcp_tool", "read_resource", "list_resources"):
             srv = str(args.get("ServerName") or "")
-            tn = str(args.get("ToolName") or "")
-            d_mcp = self._decide_mcp(srv, tn)
+            tn = str(args.get("ToolName") or "") if name == "call_mcp_tool" else name
+            d_mcp = self._decide_mcp(srv, tn, args.get("Arguments") if name == "call_mcp_tool" else args)
             if d_mcp is not None:
                 return d_mcp
         if name.startswith("mcp_") and name not in set(tcfg.get("allow", [])):
-            rest = name[4:]
-            parts = rest.split("_", 1)
-            srv = parts[0] if len(parts) == 2 else ""
-            tn = parts[1] if len(parts) == 2 else rest
-            d_mcp = self._decide_mcp(srv, tn)
+            d_mcp = self._decide_mcp("", name[4:].lstrip("_"), args, eager=True)
             if d_mcp is not None:
                 return d_mcp
+        if name in ("manage_task", "send_command_input"):
+            return self._decide_stdin(name, args, cwd_fallback)
         if name in write_args:
-            target = args.get(write_args[name])
-            if not isinstance(target, str) or not target:
-                return classify("file write with no target path", "write-unknown", f"{name}")
-            r, tags = self._tags(target, cwd_fallback)
-            if "unresolved" in tags:
-                return classify("write target not resolvable", "write-unknown", name)
-            if "credential" in tags:
-                return deny(f"refusing to write credential material: {target}", "credential-write", f"{name}:cred")
-            if "device" in tags or "system_write" in tags or "gate_internal" in tags:
-                return deny(f"refusing to write outside user-space project files: {target} (system, persistence or self-protection path)", "system-write", f"{name}:sys")
-            if "protected_ws" in tags:
-                return deny(f"refusing to write a protected workspace path: {target}", "protected-write", f"{name}:protected")
-            if "sensitive_ws" in tags:
-                return classify("write to CI/hook configuration inside the workspace", "sensitive-write", name)
-            if "inside_ws" in tags or "scratch" in tags:
-                return Decision("allow", "fast_allow", "workspace file write")
-            if self.cfg.get("access_profile") == "relaxed":
-                return Decision("allow", "relaxed_allow", "relaxed profile allowed user-space file write")
-            return classify(f"file write outside the workspace: {target}", "outside-write", name)
+            targets = self._path_args(args, write_args[name])
+            if not targets:
+                return classify("file write with no target path", "unverified-path", f"{name}")
+            verdicts = [self._decide_write(name, t, cwd_fallback) for t in targets]
+            return next((v for v in verdicts if v.decision == "deny"), None) or next((v for v in verdicts if v.decision == "classify"), verdicts[0])
         if name in read_args:
-            target = args.get(read_args[name])
-            if isinstance(target, str) and target:
+            targets = self._path_args(args, read_args[name])
+            if not targets:
+                return classify(f"{name} without a recognizable path", "unverified-path", name)
+            for target in targets:
                 r, tags = self._tags(target, cwd_fallback)
                 if "credential" in tags:
                     return deny(f"refusing to read credential material: {target}", "credential-read", f"{name}:cred")
                 if "gate_internal" in tags:
                     return deny(f"refusing to inspect security gate internals: {target}", "gate-internal-read", f"{name}:gate")
+                if name in ("grep_search", "code_search") and "cred_ancestor" in tags:
+                    return classify(f"{name} would search every file under {target}, including credential folders", "credential-sweep", name)
             return Decision("allow", "fast_allow", "file read")
         if name in url_args:
             url = args.get(url_args[name])
@@ -279,15 +462,71 @@ class Engine:
             return deny(f"tool {name} is not covered by policy", "unknown-tool", name)
         return classify(f"tool {name} has no deterministic rule", "unknown-tool", name)
 
+    @staticmethod
+    def _path_args(args: dict, declared: str) -> list[str]:
+        """The declared argument plus anything else that looks like one: argument names differ by version."""
+        out: list[str] = []
+        for key, val in args.items():
+            if key != declared and str(key).replace("_", "").lower() not in PATH_ARG_NAMES:
+                continue
+            for item in (val if isinstance(val, list) else [val]):
+                if isinstance(item, str) and item.strip():
+                    out.append(item)
+        return out
+
+    def _decide_write(self, name: str, target: str, cwd: str | None) -> Decision:
+        r, tags = self._tags(target, cwd)
+        if "unresolved" in tags:
+            return classify("write target not resolvable", "unverified-path", name)
+        if "credential" in tags:
+            return deny(f"refusing to write credential material: {target}", "credential-write", f"{name}:cred")
+        if "device" in tags or "system_write" in tags or "gate_internal" in tags:
+            return deny(f"refusing to write outside user-space project files: {target} (system, persistence or self-protection path)", "system-write", f"{name}:sys")
+        if "protected_ws" in tags:
+            return deny(f"refusing to write a protected workspace path: {target}", "protected-write", f"{name}:protected")
+        if "sensitive_ws" in tags:
+            return classify("write to CI/hook configuration inside the workspace", "sensitive-write", name)
+        if name == "delete_file" and "ws_root" in tags:
+            return deny("refusing to delete the workspace root", "recursive-delete", name)
+        if "inside_ws" in tags or "scratch" in tags:
+            return Decision("allow", "fast_allow", "workspace file write")
+        if name == "delete_file":
+            return classify(f"deletes a file outside the workspace: {target}", "outside-delete", name)
+        if self.cfg.get("access_profile") == "relaxed":
+            return Decision("allow", "relaxed_allow", "relaxed profile allowed user-space file write")
+        return classify(f"file write outside the workspace: {target}", "outside-write", name)
+
+    def _decide_stdin(self, name: str, args: dict, cwd: str | None) -> Decision:
+        """Text typed into a running process. With a shell on the other end it is just another command."""
+        text = args.get("Input")
+        if not isinstance(text, str) or re.fullmatch(r"(?i)\s*(y|n|yes|no|q|quit|exit|:q!?|[0-9]{1,4}|[\x00-\x1f]*)?\s*", text):
+            return Decision("allow", "fast_allow", "harmless tool")
+        self._soft = []
+        d = self._scan_code(text, cwd, "input")
+        if d:
+            return d
+        d = self.decide_command(text.strip(), cwd)
+        if d.decision == "deny" and d.category != "unparseable":
+            return deny(f"input to a running process: {d.reason}", d.category, d.intent)
+        if d.decision == "allow":
+            return Decision("allow", d.layer, "input to a running process: " + (d.reason or "read-only"))
+        return classify(f"input to a running process needs review: {text.strip()[:120]!r}", "stdin-input", name)
+
     def _check_url(self, url: str) -> Decision | None:
         try:
             u = urllib.parse.urlsplit(url.strip())
         except ValueError:
             return deny("malformed URL", "url", "url")
-        host = (u.hostname or "").lower()
+        host = normalize_host(u.hostname or "")
         if u.scheme not in ("http", "https", ""):
             return deny(f"URL scheme {u.scheme!r} is not allowed", "url-scheme", "url")
-        if host in set(h.lower() for h in self.tools.get("denied_hosts", [])) or host.startswith("169.254.") or host.startswith("fe80:"):
+        try:
+            port = u.port
+        except ValueError:
+            return deny("malformed URL port", "url", "url")
+        if is_loopback_host(host) and port in self.console_ports:
+            return deny("the Agy Guard console is for the user, not for the agent", "self-protection", "console")
+        if self._is_metadata_host(host):
             return deny(f"URL host {host} is a metadata/link-local address", "url-metadata", "url")
         if u.username or u.password:
             return deny("URL carries embedded credentials", "url-credential", "url")
@@ -312,7 +551,7 @@ class Engine:
                     for r in cmd.redirects:
                         entries.append({"redirect_only": r, "cwd": cwd_state["cwd"], "pipeline": pl, "idx": idx, "n": n})
                     continue
-                entry = {"simple": cmd, "cwd": cwd_state["cwd"], "pipeline": pl, "idx": idx, "n": n, "depth": depth}
+                entry = {"simple": cmd, "cwd": cwd_state["cwd"], "pipeline": pl, "idx": idx, "n": n, "depth": depth, "vars": cwd_state.get("vars") or {}}
                 entries.append(entry)
                 for w in cmd.all_words():
                     for sub in w.subs():
@@ -320,17 +559,399 @@ class Engine:
                 for r in cmd.redirects:
                     if r.heredoc is not None:
                         entry.setdefault("heredocs", []).append(r.heredoc[0])
+                self._track_vars(cmd, cwd_state)
                 # cwd tracking only for single-command pipelines
                 if n == 1 and cmd.name in ("cd", "pushd", "popd"):
                     argv = [self._static(w) for w in cmd.words[1:]]
                     if cmd.name == "popd":
                         cwd_state["cwd"] = None
                     elif not argv:
-                        cwd_state["cwd"] = HOME
+                        cwd_state["cwd"] = home()
                     elif argv[0] is None or argv[0] == "-":
                         cwd_state["cwd"] = None
                     else:
                         cwd_state["cwd"] = resolve(argv[0], cwd_state["cwd"])
+
+    def _track_vars(self, cmd: Simple, state: dict) -> None:
+        """Follow `D=~/.aws; cat $D/credentials`. Only ever used to find *more* problems."""
+        known = {**self.env, **(state.get("vars") or {})}
+        updates: dict[str, str | None] = {}
+        pairs: list[tuple[str, Word, bool]] = []
+        if not cmd.words:
+            pairs = [(n, w, "+=" in w.raw.split("=", 1)[0] + "=") for n, w in cmd.assigns]
+        elif cmd.name in ("export", "declare", "typeset", "local", "readonly"):
+            for w in cmd.words[1:]:
+                m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?)=", w.raw)
+                if m:
+                    pairs.append((m.group(1), w, bool(m.group(2))))
+        elif cmd.name in ("read", "mapfile", "readarray", "printf", "unset", "getopts"):
+            for w in cmd.words[1:]:
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", w.raw):
+                    updates[w.raw] = None
+        for name, w, append in pairs:
+            full = w.static_env(known)
+            value = expand(full.split("=", 1)[1]) if full is not None and "=" in full else None
+            if append and value is not None:
+                prev = known.get(name)
+                value = prev + value if prev is not None else None
+            updates[name] = value
+        if updates:
+            merged = dict(state.get("vars") or {})
+            merged.update(updates)
+            state["vars"] = merged
+
+    def _collect_writes(self, entries: list[dict]) -> None:
+        for e in entries:
+            s = e.get("simple")
+            targets = [r.target for r in (s.redirects if s else [e["redirect_only"]]) if r.is_write and r.target is not None]
+            if s and s.words and self._basename(s.name or "") in ("cp", "mv", "tee", "install", "curl", "wget", "ln"):
+                targets += s.words[1:]
+            for w in targets:
+                val = self._static(w)
+                rp = self._resolve(val, e["cwd"]) if val else None
+                if rp:
+                    self._written.add(rp)
+
+    # ------------------------------------------------------------------ deep checks (both profiles)
+    def _console_reference(self, text: str) -> Decision | None:
+        """The agent must not talk to the console that approves its own requests."""
+        for port in self.console_ports:
+            if re.search(rf"(?<!\d){port}(?!\d)", text) and CONSOLE_CONTEXT.search(text):
+                return deny("the Agy Guard console is for the user, not for the agent", "self-protection", "console")
+        return None
+
+    def _guard_self(self, base: str, name0: str, argv: list[str], cwd: str | None) -> Decision | None:
+        """Block the agent from pausing, uninstalling, reconfiguring or killing the guard."""
+        if "/" in name0 or name0.startswith("~"):
+            _, tags = self._tags(name0, cwd)
+            if "gate_internal" in tags:
+                return deny("running Agy Guard's own files is reserved for the user", "self-protection", "gate-exec")
+            if "credential" in tags:
+                return deny(f"refusing to execute credential material: {name0}", "credential-read", f"{base}:cred")
+        if base in ("agy-guard", "agyguard") and not (len(argv) > 1 and argv[1] in ("check", "doctor", "stats", "--help", "-h")):
+            return deny("only the user may change Agy Guard's state", "self-protection", "gate-cli")
+        for i, tok in enumerate(argv[1:], start=1):
+            if re.match(r"^agy_guard(\.(cli|engine|web_ui|remote|config_loader|store))?$", tok) and argv[i - 1] == "-m":
+                return deny("only the user may drive Agy Guard's modules", "self-protection", "gate-module")
+        if base in ("pkill", "killall", "kill", "launchctl") and re.search(r"(?i)agy|antigravity|hook\.sh", " ".join(argv[1:])):
+            return deny("stopping Agy Guard or Antigravity processes is reserved for the user", "self-protection", "gate-kill")
+        if base == "agy" and len(argv) > 2 and argv[1] == "hooks" and argv[2] not in ("list", "show", "--help"):
+            return deny("changing Antigravity hooks is reserved for the user", "self-protection", "hooks-cli")
+        return None
+
+    @staticmethod
+    def _token_paths(tok: str) -> list[str]:
+        """Every substring of an argument that a program could open as a path."""
+        out: list[str] = []
+        m = re.match(r"(?i)^['\"]?file:(?://[^/]*)?(/.*)$", tok)
+        if m:
+            return [urllib.parse.unquote(m.group(1))]
+        if "://" in tok:
+            return []
+        if not tok.startswith("-"):
+            out.append(tok)
+        if tok.startswith("@"):
+            out.append(tok[1:])
+        if "=" in tok:
+            tail = tok.split("=", 1)[1].lstrip("@<")
+            if tail:
+                out.append(tail)
+        out += [x.group(1) for x in re.finditer(r"(?:^|[,:=@])((?:~|/|\.\.?/)[^,:=@]*)(?=[,:=@]|$)", tok)]
+        return out[:16]
+
+    def _path_problem(self, path: str, cwd: str | None, is_glob: bool, who: str) -> Decision | None:
+        bases = [cwd] if cwd else [None, home()]
+        for c in bases:
+            if is_glob and re.search(r"[*?\[]", path):
+                found, reaches = self.pp.glob_hits(path, c) if self._glob_worth_expanding(path) else self.pp.glob_hits(path, c, cap=0)
+                if reaches:
+                    return deny(f"wildcard {path} reaches credential files", "credential-read", f"{who}:cred")
+                candidates = found
+            else:
+                candidates = [path]
+            for cand in candidates:
+                _, tags = self._tags(cand, c)
+                if "credential" in tags:
+                    return deny(f"refusing to touch credential material: {cand}", "credential-read", f"{who}:cred")
+                if "gate_internal" in tags:
+                    return deny(f"refusing to inspect security gate internals: {cand}", "gate-internal-read", f"{who}:gate")
+        return None
+
+    @staticmethod
+    def _glob_worth_expanding(path: str) -> bool:
+        segs = path.split("/")
+        if sum(1 for x in segs if re.search(r"[*?\[]", x)) > 4:
+            return False
+        return any(_seg_match(segs[-1], name) for name in CREDENTIAL_BASENAMES)
+
+    def _scan_words(self, words: list[Word], cwd: str | None, tracked: dict | None, who: str, argv: list[str] | None = None) -> Decision | None:
+        """Credential/gate check that sees through variables, braces, wildcards and key=path arguments."""
+        known = {k: v for k, v in {**self.env, **(tracked or {})}.items() if v is not None}
+        skip_opts = {"-i", "-o", "--identity", "-F"} if who in self.key_consumers else set()
+        skip = False
+        positional = 0
+        for w in words:
+            literal = w.static()
+            if skip:
+                skip = False
+                continue
+            if literal in skip_opts:
+                skip = True
+                continue
+            if literal is None or not literal.startswith("-"):
+                positional += 1
+            if any(p.kind == "procsub" for p in w.parts):
+                continue
+            value = w.static_env(known)
+            if value is None:
+                pattern_arg = who in ("grep", "egrep", "fgrep", "rg", "ag", "ack", "sed", "awk", "gawk", "jq", "yq") and positional == 1
+                if who in FILE_READERS and not pattern_arg:
+                    prefix = ""
+                    for p in w.parts:
+                        if p.kind in ("lit", "sq", "dq"):
+                            prefix += p.text
+                        elif p.kind == "var" and p.text in known:
+                            prefix += known[p.text]
+                        else:
+                            break
+                    _, tags = self._tags(prefix.rsplit("/", 1)[0], cwd) if "/" in prefix else (None, set())
+                    if not ({"inside_ws", "scratch"} & tags):
+                        self._flag(f"{who} opens a path that is only known at run time: {w.raw[:120]}", "computed-path")
+                continue
+            from_var = any(p.kind == "var" and p.text in known and not p.quoted for p in w.parts)
+            is_glob = w.has_glob or from_var
+            for piece in (value.split() if from_var else [value]):
+                if len(piece) > 4096:
+                    continue
+                for tok in self._token_paths(piece):
+                    cands = expand_braces(tok) if (w.has_brace or from_var) else [tok]
+                    if len(cands) >= 128:
+                        self._flag("brace expansion is too large to check", "opaque-code")
+                    for cand in cands:
+                        d = self._path_problem(cand, cwd, is_glob, who)
+                        if d:
+                            return d
+        return None
+
+    def _check_shell_string(self, code: str, cwd: str | None, e: dict | None, quiet: bool = False) -> Decision | None:
+        if self._scanning >= 4:
+            return None
+        self._scanning += 1
+        try:
+            entries: list[dict] = []
+            self._walk(parse(code), {"cwd": cwd}, entries, (e or {}).get("depth", 0) + 1)
+            for se in entries:
+                d = self._hard_check(se)
+                if d:
+                    return d
+        except (ParseError, RecursionError):
+            if not quiet:
+                self._flag("embedded shell text could not be read", "opaque-code")
+        finally:
+            self._scanning -= 1
+        return None
+
+    def _check_runner(self, base: str, words: list[Word], argv: list[str], e: dict, s: Simple) -> Decision | None:
+        """`uv run`, `tmux new`, `watch`, `arch -arm64`...: look at the command they start."""
+        toks = argv[1:]
+        first = next((t for t in toks if not t.startswith("-")), "")
+        need = RUNNER_SUBCOMMANDS.get(base)
+        if need is not None and first not in need:
+            return None
+        for t in toks:
+            if canonical_command_name(t) in PRIVILEGED:
+                return deny(f"'{canonical_command_name(t)}' started through {base}", "denied-command", canonical_command_name(t))
+        if base in ("watch", "parallel", "tmux", "screen", "script"):
+            joined = " ".join(t for t in toks if not t.startswith("-"))
+            for text in [t for t in toks if re.search(r"\s", t)] + ([joined] if base in ("watch", "parallel") else []):
+                d = self._check_shell_string(text, e["cwd"], e, quiet=True)
+                if d:
+                    return d
+        i = 1
+        while i < len(words):
+            t = argv[i]
+            if t.startswith("-") or t.isdigit() or re.match(r"^\w+=", t) or (need and t in need) or t in ("new", "new-session", "new-window", "split-window"):
+                i += 1
+                continue
+            break
+        for start in ((i, i + 1) if base in ("conda", "mamba", "micromamba", "script", "direnv") else (i,)):
+            if start < len(words):
+                sub_e = dict(e)
+                sub_e["idx"], sub_e["n"] = 0, 1
+                d = self._check_cmd(words[start:], sub_e, Simple([], words[start:], []))
+                if d:
+                    return d
+        return None
+
+    def _flag_risky(self, base: str, words: list[Word], argv: list[str], e: dict, s: Simple) -> None:
+        """Things the relaxed profile must not wave through on its own."""
+        cwd = e["cwd"]
+        args = argv[1:]
+        joined = " ".join(args)
+        recursive = (
+            (base in RECURSIVE_READERS and "--files" not in args)
+            or (base in ("grep", "egrep", "fgrep") and any(re.fullmatch(r"-[a-zA-Z]*[rR][a-zA-Z]*", a) or a in ("--recursive", "--dereference-recursive") for a in args))
+            or (base in ("find", "fd", "fdfind") and any(a in ("-exec", "-execdir", "-ok", "-okdir", "-x", "-X", "--exec", "--exec-batch") for a in args))
+        )
+        if recursive:
+            targets = [a for a in args if not a.startswith("-") and self._looks_like_path(a)] or [cwd or home()]
+            for t in targets:
+                _, tags = self._tags(t, cwd)
+                if "cred_ancestor" in tags:
+                    self._flag(f"{base} would search every file under {t}, including credential folders", "credential-sweep")
+                    break
+        if base == "gh" and args[:1] == ["gist"] and args[1:2] in (["create"], ["edit"]):
+            self._flag("gh gist publishes file contents", "outbound-data")
+        if base in ("make", "gmake") and re.search(r"(^|\s)(SHELL|MAKEFLAGS|\.SHELLFLAGS)=", joined):
+            self._flag("make with a replaced shell", "opaque-code")
+        if base in ("shopt", "setopt") and re.search(r"dotglob|globdots", joined):
+            self._flag("changes how wildcards match hidden files", "opaque-code")
+        if base == "git" and re.search(r"^push\b.*(\s(https?|ssh|git|file)://|\s[^\s/]+@[^\s:]+:)", joined):
+            self._flag("git push to an address that is not a configured remote", "outbound-data")
+        if "/" in argv[0]:
+            self._scan_script_file(argv[0], cwd, "")
+
+    def _scan_code(self, code: str, cwd: str | None, base: str, script: bool = False) -> Decision | None:
+        """Inspect interpreter source (inline or a script file) for guarded paths and hidden commands."""
+        code = code[:SCRIPT_SCAN_LIMIT]
+        d = self._console_reference(code)
+        if d:
+            return d
+        if METADATA_RE.search(code):
+            return deny("code contacts a cloud metadata address", "url-metadata", base)
+        writes = re.search(r"['\"][wax]b?\+?['\"]|write|unlink|remove|rmtree|rename|symlink|chmod|copy|move|appendFile|mkdir", code)
+        literals = [m.group(2) for m in STRING_LITERAL.finditer(code)][:600]
+        literals += [m.group() for m in re.finditer(r"(?<![\w/~])~/[^\s'\"`)\];,]+", code)][:100]
+        for lit in literals:
+            text = re.sub(r"^(?:\$?\{[^}]*\}|#\{[^}]*\}|%s)", "", lit.strip())
+            if not text or len(text) > 1024 or re.search(r"\s", text) or not ("/" in text or text.startswith(("~", "."))):
+                continue
+            tries = [(text, cwd)]
+            if text[0] in "/." and is_home_relative(text):
+                tries.append((home().rstrip("/") + "/" + text.lstrip("/"), None))
+            for cand, c in tries:
+                _, tags = self._tags(cand, c)
+                if script and ("inside_ws" in tags or re.search(r"(^|/)\.env(\.[\w.-]+)?$", cand)):
+                    continue  # project code naming its own .env is ordinary
+                if "credential" in tags:
+                    return deny(f"{base} code opens credential material: {lit[:120]}", "credential-read", f"{base}:cred")
+                if "gate_internal" in tags:
+                    return deny(f"{base} code touches security gate internals: {lit[:120]}", "gate-internal-read", f"{base}:gate")
+                if writes and "system_write" in tags and not script:
+                    self._flag(f"{base} code names a system or startup path: {lit[:120]}", "opaque-code")
+        if EXEC_CALL.search(code):
+            m = None if script else PRIVILEGED_WORD.search(code)
+            if m:
+                return deny(f"'{m.group(1)}' started from {base} code", "denied-command", m.group(1))
+            if base in ("perl", "ruby"):
+                literals += [x.group(2) for x in QUOTE_OPERATOR.finditer(code)][:200]
+            for lit in literals:
+                head = canonical_command_name(lit.split()[0]) if lit.split() else ""
+                if head in PRIVILEGED:
+                    return deny(f"'{head}' started from {base} code", "denied-command", head)
+                if re.search(r"\s", lit.strip()) and len(lit) < 2000:
+                    d = self._check_shell_string(lit, cwd, None, quiet=True)
+                    if d and d.category in SCRIPT_DENY_CATEGORIES:
+                        return deny(f"{base} code runs a blocked command: {d.reason}", d.category, d.intent)
+            if not script and re.search(r"(?i)(system|popen|exec\w*|spawn\w*|run|call)\s*\(\s*(?:[^'\"\[\s)]|['\"][^'\"]*['\"]\s*[+%.])", code):
+                self._flag(f"{base} code builds a command at run time", "opaque-code")
+        if not script and OBFUSCATED.search(code):
+            self._flag(f"{base} code decodes or evaluates hidden text", "opaque-code")
+        return None
+
+    def _scan_script_arg(self, base: str, argv: list[str], cwd: str | None) -> None:
+        for tok in argv[1:]:
+            if tok in ("-c", "-e", "-m", "--eval", "-p", "--print", "-", "-s", "--version", "-V", "--check", "--test"):
+                return
+            if tok.startswith("-"):
+                continue
+            if base not in ("awk", "gawk", "mawk"):
+                self._scan_script_file(tok, cwd, base)
+            return
+
+    def _scan_script_file(self, tok: str, cwd: str | None, base: str) -> None:
+        """Running a file is only as safe as the file: surface blocked actions hidden inside it."""
+        path = self._resolve(tok, cwd)
+        if not path or self._scanning:
+            return
+        if path in self._written:
+            self._flag(f"{tok} is written and run by the same command", "opaque-script")
+            return
+        if not is_local_target() or not os.path.isfile(path):
+            return
+        if any(path.startswith(x) for x in ("/usr/", "/bin/", "/sbin/", "/opt/", "/System/", "/Library/", "/Applications/")):
+            return
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read(SCRIPT_SCAN_LIMIT + 1)
+        except OSError:
+            return
+        if b"\0" in raw[:4096]:
+            return
+        if len(raw) > SCRIPT_SCAN_LIMIT:
+            self._flag(f"{tok} is too large to inspect", "opaque-script")
+            return
+        text = raw.decode("utf-8", "replace")
+        shebang = text.split("\n", 1)[0] if text.startswith("#!") else ""
+        if not base and not shebang and "." in os.path.basename(path) and not path.endswith((".sh", ".bash", ".zsh", ".command")):
+            return
+        is_shell = base in SHELLS or base in ("source", ".") or (not base and not re.search(r"python|node|perl|ruby|php|deno|bun", shebang))
+        saved, self._soft = self._soft, []
+        self._scanning += 1
+        found: Decision | None = None
+        try:
+            if is_shell:
+                for rx, reason in self.raw_patterns:
+                    if rx.search(text):
+                        found = deny(reason, "raw-pattern", "script")
+                        break
+                try:
+                    entries: list[dict] = []
+                    self._walk(parse(text), {"cwd": os.path.dirname(path) if cwd is None else cwd}, entries, 1)
+                    for se in entries:
+                        if found:
+                            break
+                        d = self._hard_check(se)
+                        if d and d.category in SCRIPT_DENY_CATEGORIES:
+                            found = d
+                except (ParseError, RecursionError):
+                    m = re.search(r"(?m)^\s*(?:\w+=\S*\s+)*(?:/usr/bin/)?(" + "|".join(sorted(PRIVILEGED)) + r")\b(?=\s|$)", text)
+                    if m and not found:
+                        found = deny(f"'{m.group(1)}'", "denied-command", "script")
+            else:
+                found = self._scan_code(text, cwd, base or "script", script=True)
+            outbound = [x for x in self._soft if x[1] == "outbound-data"]
+        finally:
+            self._scanning -= 1
+            self._soft = saved
+        if found:
+            self._flag(f"{tok} contains an action that is normally blocked: {found.reason}", "opaque-script")
+        elif outbound:
+            self._flag(f"{tok} sends data out: {outbound[0][0]}", "outbound-data")
+
+    def _check_network_hosts(self, base: str, toks: list[str]) -> Decision | None:
+        joined = " ".join(toks)
+        if METADATA_RE.search(joined):
+            return deny("cloud metadata address: it hands out machine credentials", "url-metadata", f"{base}:metadata")
+        if base not in URL_CLIENTS:
+            return None
+        for t in toks:
+            if t.startswith("-") and "=" not in t:
+                continue
+            host = url_host(t.split("=", 1)[1] if t.startswith("-") else t)
+            if host and self._is_metadata_host(host):
+                return deny(f"{host} is a cloud metadata or link-local address", "url-metadata", f"{base}:metadata")
+        return None
+
+    def _is_metadata_host(self, host: str) -> bool:
+        h = normalize_host(host)
+        names = {normalize_host(x) for x in self.tools.get("denied_hosts", [])}
+        if h in names or METADATA_RE.search(h):
+            return True
+        try:
+            return ipaddress.ip_address(h).is_link_local
+        except ValueError:
+            return False
 
     # ------------------------------------------------------------------ hard deny
     def _hard_check(self, e: dict) -> Decision | None:
@@ -345,6 +966,9 @@ class Engine:
         for name, w in s.assigns:
             if name in DANGEROUS_ENV:
                 return deny(f"setting {name} can hijack later commands; run the command without it", "env-hijack", f"env:{name}")
+        d = self._scan_words([w for _, w in s.assigns] + [r.target for r in s.redirects if r.target is not None and r.op not in ("<<", "<<-")], cwd, e.get("vars"), "assignment")
+        if d:
+            return d
         if not s.words:
             return None
         return self._check_cmd(s.words, e, s)
@@ -371,6 +995,8 @@ class Engine:
                 return deny(f"refusing to write {tgt}: system, persistence or self-protection path", "system-write", "redirect")
             if "protected_ws" in tags:
                 return deny(f"refusing to write protected workspace path {tgt}", "protected-write", "redirect")
+            if "sensitive_ws" in tags:
+                self._flag(f"writes CI/hook configuration {tgt}", "sensitive-write")
         else:
             rp, tags = self._tags(tgt, cwd)
             if "credential" in tags:
@@ -379,8 +1005,8 @@ class Engine:
                 return deny(f"refusing to inspect security gate internals: {tgt}", "gate-internal-read", "redirect")
         return None
 
-    def _unwrap(self, words: list[Word]) -> tuple[list[Word], bool]:
-        """Strip wrapper commands. Returns (words, dynamic_args)."""
+    def _unwrap(self, words: list[Word], e: dict | None = None) -> tuple[list[Word], bool]:
+        """Strip wrapper commands. Returns (words, dynamic_args). `env -C` updates e["cwd"]."""
         dynamic = False
         guard = 0
         while words and guard < 10:
@@ -397,7 +1023,18 @@ class Engine:
                         return words[i:], dynamic
                     if st in ("-i", "--ignore-environment", "-0", "--null", "-v", "--debug"):
                         i += 1
-                    elif st in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                    elif st.startswith("-S") or st.startswith("--split-string") or re.match(r"^-[iv0]+S", st):
+                        return [words_from_static("__env_split__")], dynamic
+                    elif st in ("-C", "--chdir") or st.startswith("--chdir=") or (st.startswith("-C") and len(st) > 2):
+                        if st in ("-C", "--chdir"):
+                            val = self._static(words[i + 1]) if i + 1 < len(words) else None
+                            i += 2
+                        else:
+                            val = st.split("=", 1)[1] if st.startswith("--") else st[2:]
+                            i += 1
+                        if e is not None:
+                            e["cwd"] = resolve(val, e.get("cwd")) if val else None
+                    elif st in ("-u", "--unset", "-P", "-a", "--argv0"):
                         i += 2
                     elif re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", st):
                         nm = st.split("=", 1)[0]
@@ -414,13 +1051,10 @@ class Engine:
                 i = 1
                 if base in ("command",) and len(words) > 1 and self._static(words[1]) in ("-v", "-V"):
                     return words, dynamic
+                val_opts = WRAPPER_VALUE_OPTS.get(base, set())
                 while i < len(words) and (self._static(words[i]) or "").startswith("-"):
-                    st = self._static(words[i])
-                    if base in ("nice", "ionice", "chrt", "taskset", "stdbuf", "strace", "ltrace") and st in ("-n", "-c", "-p", "-o", "-e", "-i", "-a", "-f", "-E"):
-                        i += 2
-                    else:
-                        i += 1
-                if base == "taskset" and i < len(words) and not (self._static(words[i]) or "").startswith("-"):
+                    i += 2 if self._static(words[i]) in val_opts else 1
+                if base in ("taskset", "chrt") and i < len(words) and not (self._static(words[i]) or "").startswith("-"):
                     i += 1
                 words = words[i:]
                 continue
@@ -455,7 +1089,8 @@ class Engine:
 
     def _check_cmd(self, words: list[Word], e: dict, s: Simple) -> Decision | None:
         cwd = e["cwd"]
-        words, dynamic_args = self._unwrap(words)
+        words, dynamic_args = self._unwrap(words, e)
+        cwd = e["cwd"]
         if not words:
             return None
         name0 = self._static(words[0])
@@ -463,6 +1098,8 @@ class Engine:
             return deny("command name is computed at runtime (variable or substitution); write the command literally", "dynamic-command", "dynamic-command")
         if name0.startswith("__env_hijack__"):
             return deny("environment override that can hijack the command", "env-hijack", "env")
+        if name0 == "__env_split__":
+            return deny("env -S hides the real command in a string; run the command directly", "opaque-args", "env-split")
         if name0 == "__xargs_file__":
             return deny("xargs reading arguments from a file cannot be checked", "opaque-args", "xargs")
         base = self._basename(name0)
@@ -475,6 +1112,9 @@ class Engine:
             return deny(f"'{base}' is on the hard-deny list", "denied-command", base)
         if base == "sudo" or name0.endswith("/sudo"):
             return deny("sudo is never allowed", "denied-command", "sudo")
+        d = self._guard_self(base, name0, argv, cwd)
+        if d:
+            return d
 
         # command_patterns
         for pname, rx, reason, scope in self.patterns:
@@ -487,12 +1127,28 @@ class Engine:
                     continue
             return deny(f"{reason} ({base})", "pattern", f"{base}:{reason[:24]}")
 
+        if base in RUNNERS:
+            d = self._check_runner(base, words, argv, e, s)
+            if d:
+                return d
+        if base in ("npm", "npx", "pnpm", "yarn", "bunx"):
+            for i, tok in enumerate(argv[1:], start=1):
+                code = tok.split("=", 1)[1] if tok.startswith("--call=") else argv[i + 1] if tok in ("-c", "--call") and i + 1 < len(argv) else None
+                d = self._check_shell_string(code, cwd, e) if code else None
+                if d:
+                    return d
+        d = self._scan_words(arg_words, cwd, e.get("vars"), base, argv)
+        if d:
+            return d
+        self._flag_risky(base, words, argv, e, s)
+
         # interpreters and code execution
         if base in self.interpreters:
             d = self._check_interpreter(base, words, e, s, dynamic_args)
             if d:
                 return d
         if base in ("source", "."):
+            self._scan_script_arg(base, argv, cwd)
             if any(p.kind == "procsub" for w in arg_words for p in w.parts):
                 return deny("sourcing a process substitution executes unknown code", "pipe-to-shell", "source")
             if any_dynamic:
@@ -573,7 +1229,7 @@ class Engine:
         cwd = e["cwd"]
         # -c / -e code
         for i, tok in enumerate(argv[1:], start=1):
-            if tok in ("-c", "-e", "--eval", "-p", "--print") or (base in SHELLS and re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", tok)):
+            if tok in ("-c", "-e", "--eval", "-p", "--print") or tok in EVAL_FLAGS.get(base, ()) or (base in SHELLS and re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", tok)):
                 if i + 1 >= len(words):
                     return deny(f"{base} {tok} without code", "opaque-exec", base)
                 code_w = words[i + 1]
@@ -589,6 +1245,9 @@ class Engine:
                         if d:
                             return d
                 else:
+                    d = self._scan_code(code, cwd, base)
+                    if d:
+                        return d
                     if self.pp.self_root and not self.pp.is_self_workspace and self.pp.self_root in code:
                         return deny("inline code references security gate internals", "gate-internal-read", base)
                     for gp in self.pp.gate_paths:
@@ -600,10 +1259,23 @@ class Engine:
                     if re.search(r"(?i)(subprocess|os\.system|os\.popen|child_process|exec\(|spawn\(|Runtime\.getRuntime)", code) and re.search(r"(rm\s+-r|sudo|mkfs|dd\s+if=|/etc/|\.ssh|[a-zA-Z]:[/\\]|curl|wget|socket)", code):
                         return deny(f"inline {base} code shells out to a dangerous command", "opaque-exec", base)
                 return None
+        if base in ("awk", "gawk", "mawk", "perl", "ruby"):
+            for w in arg_words:
+                prog = self._static(w)
+                if prog and re.search(r"[(`{]", prog):
+                    d = self._scan_code(prog, cwd, base)
+                    if d:
+                        return d
+                    if base in ("awk", "gawk", "mawk") and EXEC_CALL.search(prog):
+                        self._flag(f"{base} program starts other commands", "opaque-code")
+        self._scan_script_arg(base, argv, cwd)
         # stdin sources
         for r in s.redirects:
             if r.op in ("<<", "<<-") and r.heredoc is not None and base not in SHELLS:
                 body = r.heredoc[0]
+                d = self._scan_code(body, cwd, base)
+                if d:
+                    return d
                 if self.pp.self_root and not self.pp.is_self_workspace and self.pp.self_root in body:
                     return deny("heredoc script references security gate internals", "gate-internal-read", base)
                 for gp in self.pp.gate_paths:
@@ -615,7 +1287,10 @@ class Engine:
                 if re.search(r"(?i)(subprocess|os\.system|os\.popen|child_process|shutil\.rmtree|os\.remove|unlink|rmdir|socket|urllib|requests\.|http\.client|fetch\(|open\(.*[\"']w)", body) and re.search(r"(rm\s+-r|sudo|mkfs|dd\s+if=|/etc/|\.ssh|/home/|~|[a-zA-Z]:[/\\]|curl|wget|socket|connect\()", body):
                     return deny(f"{base} heredoc script does file deletion, system or network access; write it to a workspace file so it can be reviewed", "opaque-exec", base)
                 if base in ("python", "python3", "py", "perl", "ruby", "node", "php"):
-                    return deny("interpreters executing inline or redirected code are not fast-allowable", "opaque-exec", base)
+                    if self.cfg.get("access_profile") != "relaxed":
+                        return deny("interpreters executing inline or redirected code are not fast-allowable", "opaque-exec", base)
+                    if re.search(r"(?i)\b(os\.system|os\.popen|os\.exec\w*|os\.spawn\w*|subprocess|child_process|shutil\.rmtree|ctypes|__import__|importlib\.import_module|b64decode|exec\s*\(|eval\s*\(|compile\s*\()\b", body):
+                        return classify(f"{base} heredoc executes subprocess, dynamic code or recursive deletion", "opaque-code", base)
             if r.op in ("<<", "<<-") and r.heredoc is not None and base in SHELLS:
                 sub = parse(r.heredoc[0])
                 entries: list = []
@@ -666,14 +1341,14 @@ class Engine:
             recursive = True
         if dynamic or any(w.dynamic and self._static(w) is None for w in arg_words):
             if recursive:
-                return deny(f"recursive delete with computed targets cannot be verified", "recursive-delete", f"{base}:dynamic")
+                return deny("recursive delete with computed targets cannot be verified", "recursive-delete", f"{base}:dynamic")
             return deny("delete with computed targets cannot be verified; use literal paths", "delete-dynamic", f"{base}:dynamic")
         for t in targets:
             norm_t = normalize_policy_path(t, cwd)
             rp, tags = self._tags(t, cwd)
             if "unresolved" in tags:
                 return deny(f"delete target {t} cannot be resolved (unknown working directory)", "delete-unresolved", f"{base}:unresolved")
-            if rp in ("/", HOME) or norm_t in ("/", normalize_policy_path(HOME)) or "ws_root" in tags or any(rp == (sc or "").rstrip("/") for sc in self.pp.scratch) or ("cred_ancestor" in tags and (rp.count("/") <= 2 or norm_t.count("/") <= 2)):
+            if rp in ("/", home()) or norm_t in ("/", normalize_policy_path(home())) or "ws_root" in tags or any(rp == (sc or "").rstrip("/") for sc in self.pp.scratch) or ("cred_ancestor" in tags and (rp.count("/") <= 2 or norm_t.count("/") <= 2)):
                 return deny(f"refusing to delete {t}: root, home or workspace root", "recursive-delete", f"{base}:root")
             if "system_write" in tags:
                 return deny(f"refusing to delete {t}: system, persistence or self-protection path", "system-write", f"{base}:sys")
@@ -794,6 +1469,8 @@ class Engine:
             return deny(f"{base} writing protected workspace path {tok}", "protected-write", f"{base}:protected")
         if "ws_root" in tags and base in ("mv", "rm", "chmod", "chown"):
             return deny(f"{base} on the workspace root itself", "protected-write", f"{base}:root")
+        if "sensitive_ws" in tags:
+            self._flag(f"{base} writes CI/hook configuration {tok}", "sensitive-write")
         return None
 
     def _check_writes(self, base: str, argv: list[str], cwd: str | None) -> Decision | None:
@@ -845,26 +1522,41 @@ class Engine:
         if dynamic:
             return deny(f"{base} with a computed argument (variable or command substitution) could carry local data; use literal values", "network-dynamic", f"{base}:dynamic")
         toks = argv[1:]
-        if base == "curl":
-            for j, t in enumerate(toks):
-                key = t.split("=", 1)[0] if t.startswith("--") and "=" in t else t
-                val = t.split("=", 1)[1] if t.startswith("--") and "=" in t else (toks[j + 1] if j + 1 < len(toks) else "")
-                if key in CURL_DATA or (t.startswith("-d") and len(t) > 2 and not t.startswith("--")):
-                    if key in ("-T", "--upload-file"):
-                        return deny("curl --upload-file sends a local file", "exfil", "curl:upload")
-                    v = t[2:] if (t.startswith("-d") and len(t) > 2 and not t.startswith("--")) else val
-                    if v.startswith("@") or v.startswith("=@") or "=@" in v:
+        d = self._check_network_hosts(base, toks)
+        if d:
+            return d
+        if base in ("curl", "curlie"):
+            opts, urls = curl_options(toks)
+            sends = False
+            for opt, val in opts:
+                if opt in ("-T", "--upload-file"):
+                    return deny("curl --upload-file sends a local file", "exfil", "curl:upload")
+                if opt in ("-K", "--config") or opt.startswith("--netrc") or opt == "-n":
+                    return deny("curl reading credentials/config from files", "pattern", "curl:config")
+                is_data = opt in CURL_DATA or opt.startswith(CURL_LONG_DATA)
+                if is_data:
+                    sends = True
+                    reads_file = val.startswith(("@", "=@", "<")) or "=@" in val or "=<" in val
+                    if opt in ("--data-urlencode", "--url-query") and re.match(r"^[^=]*@", val):
+                        reads_file = True
+                    if opt in ("--data-raw", "--form-string"):
+                        reads_file = False
+                    if reads_file:
                         return deny("curl sending local file contents (@file)", "exfil", "curl:data-file")
-                if t in ("-o", "--output") and j + 1 < len(toks):
-                    d = self._check_write_target(toks[j + 1], cwd, "curl")
+                if opt in ("-H", "--header", "--proxy-header") and val.startswith("@"):
+                    return deny("curl sending local file contents as headers (@file)", "exfil", "curl:header-file")
+                if opt in ("--variable",) or opt.startswith("--expand-"):
+                    return deny("curl variables can read local files", "exfil", "curl:variable")
+                if opt in ("-o", "--output", "--output-dir", "-D", "--dump-header", "-c", "--cookie-jar", "--trace", "--trace-ascii", "--stderr"):
+                    d = self._check_write_target(val, cwd, "curl")
                     if d:
                         return d
-                if t.startswith("--output="):
-                    d = self._check_write_target(t.split("=", 1)[1], cwd, "curl")
-                    if d:
-                        return d
-            if e["idx"] > 0 and any(t in ("-d", "--data", "--data-binary", "--data-raw", "-T", "--upload-file", "-F", "--form") for t in toks) and any(v in ("@-", "-", ".") for v in toks):
+                if opt in ("-X", "--request") and val.upper() not in ("GET", "HEAD", "OPTIONS"):
+                    sends = True
+            if e["idx"] > 0 and sends and any(v in ("@-", "-", ".") for _, v in opts):
                 return deny("curl uploading piped data", "exfil", "curl:stdin")
+            if sends and not (urls and all(is_loopback_host(url_host(u)) for u in urls)):
+                self._flag("curl sends data to a remote host", "outbound-data")
         if base == "wget":
             for j, t in enumerate(toks):
                 if t in ("-O", "--output-document", "-P", "--directory-prefix") and j + 1 < len(toks):
@@ -883,7 +1575,27 @@ class Engine:
             return deny("gh api uploading piped data", "exfil", "gh:stdin")
         if base == "aws" and e["idx"] > 0:
             return deny("piping local data into aws", "exfil", "aws:stdin")
+        if base == "wget" and any(t.startswith(("--post-data", "--body-data", "--method")) for t in toks):
+            self._flag("wget sends data to a remote host", "outbound-data")
+        if base in ("scp", "rsync"):
+            pos = [t for t in toks if not t.startswith("-")]
+            if len(pos) >= 2 and (re.match(r"^[^/]+:", pos[-1]) or pos[-1].startswith("rsync://")):
+                self._flag(f"{base} copies local files to {pos[-1].split(':', 1)[0]}", "outbound-data")
+        if base in TRANSFER_CLIENTS and not any(is_loopback_host(url_host(t)) for t in toks if not t.startswith("-")):
+            self._flag(f"{base} opens a raw connection to a remote host", "outbound-data")
+        if base in ("http", "https", "httpie", "xh") and any(re.search(r"[^=]=|:=|@", t) for t in toks[1:]):
+            self._flag(f"{base} sends data to a remote host", "outbound-data")
+        if base in ("docker", "podman") and re.search(r"(^|\s)(run|create|exec)\b", " ".join(toks)):
+            if re.search(r"--privileged\b|docker\.sock|--(pid|ipc|userns|net|network)[= ]host\b|(?:-v|--volume)[= ]?/:|source=/[,\s]|--cap-add[= ](ALL|SYS_ADMIN)", " ".join(toks)):
+                return deny(f"{base} container with host-level access", "container-escape", f"{base}:host")
         if base == "ssh":
+            for r in e["simple"].redirects:
+                if r.op == "<":
+                    self._flag("ssh sends a local file to a remote host", "outbound-data")
+                if r.heredoc is not None:
+                    d = self._check_shell_string(r.heredoc[0], None, e)
+                    if d:
+                        return d
             remote = self._ssh_remote_command(arg_words)
             if remote:
                 try:
@@ -942,10 +1654,13 @@ class Engine:
                 return why
             if not s.words:
                 continue
-            words, dynamic = self._unwrap(s.words)
+            e = dict(e)
+            words, dynamic = self._unwrap(s.words, e)
             if dynamic:
                 return "xargs / dynamic arguments"
             if not words:
+                if s.words:
+                    return "wrapper without a readable command"
                 continue
             for w in words:
                 if self._static(w) is None:
@@ -970,6 +1685,8 @@ class Engine:
                 rp, tags = self._tags(tok, e["cwd"])
                 if "gate_internal" in tags:
                     return f"touches security gate internals {tok}"
+                if "credential" in tags or "cred_ancestor" in tags and base in FILE_READERS:
+                    return f"may read credentials under {tok}"
                 if "inside_ws" in tags or "scratch" in tags:
                     if "system_write" in tags:
                         return f"touches system or self-protection path {tok}"

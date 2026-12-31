@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="color-scheme" content="light dark" />
+<title>Agy Guard</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml" />
+<link rel="stylesheet" href="/app.css" />
+<script src="/app.js"></script>
+</head>
+<body>
+<noscript>控制台需要启用 JavaScript。</noscript>
+
+<div id="lock" class="lock" hidden>
+  <div class="lock-box">
+    <img src="/icon.svg" alt="" width="44" height="44" />
+    <h1>请重新打开控制台</h1>
+    <p id="lock-reason">这个页面没有登录信息。为了防止 AI 自己打开控制台给自己批准，每次都要从你这边启动。</p>
+    <p>打开 <strong>Agy Guard.app</strong>，或在终端运行：</p>
+    <pre class="code">./agy-guard ui --open</pre>
+  </div>
+</div>
+
+<div id="app" class="app" hidden>
+  <aside class="side">
+    <div class="brand">
+      <img src="/icon.svg" alt="" width="26" height="26" />
+      <div><strong>Agy Guard</strong><span>v__VERSION__</span></div>
+    </div>
+    <nav id="nav" aria-label="主导航">
+      <button type="button" data-page="home">总览</button>
+      <button type="button" data-page="logs">记录</button>
+      <button type="button" data-page="rules">规则</button>
+      <button type="button" data-page="try">试一试</button>
+      <button type="button" data-page="ssh">远端<span id="nav-count" class="count" hidden></span></button>
+      <button type="button" data-page="health">体检<span id="nav-health" class="dot" hidden><span class="sr">有问题需要处理</span></span></button>
+    </nav>
+    <div class="side-foot">
+      <label for="theme">外观</label>
+      <select id="theme">
+        <option value="auto">跟随系统</option>
+        <option value="light">浅色</option>
+        <option value="dark">深色</option>
+      </select>
+      <button type="button" id="quit" class="side-quit">退出控制台</button>
+    </div>
+  </aside>
+
+  <main id="main" tabindex="-1">
+    <section id="pending" class="pending" aria-live="assertive" hidden></section>
+
+    <!-- 总览 -->
+    <section class="page" id="page-home">
+      <div class="hero">
+        <div class="hero-text">
+          <h1 id="state-title">正在读取状态</h1>
+          <p id="state-sub"></p>
+          <div class="actions" id="state-actions"></div>
+        </div>
+        <svg id="gate" class="gate" viewBox="0 0 220 112" aria-hidden="true">
+          <line class="gate-ground" x1="6" y1="104" x2="214" y2="104" />
+          <g class="gate-arm">
+            <rect x="40" y="47" width="164" height="13" rx="2" class="arm-base" />
+            <path class="arm-stripe" d="M64 47h16l-8 13H56zM100 47h16l-8 13H92zM136 47h16l-8 13h-16zM172 47h16l-8 13h-16z" />
+            <rect x="14" y="44" width="22" height="19" rx="2" class="arm-weight" />
+          </g>
+          <rect x="34" y="38" width="20" height="66" rx="3" class="gate-post" />
+          <circle cx="44" cy="53.5" r="4" class="gate-pin" />
+          <circle cx="44" cy="27" r="7" class="gate-lamp" />
+          <rect x="196" y="66" width="8" height="38" rx="2" class="gate-post" />
+        </svg>
+      </div>
+
+      <div class="block">
+        <div class="block-head">
+          <h2>通行带</h2>
+          <p id="lane-note"></p>
+        </div>
+        <div id="lanes" class="lanes"></div>
+      </div>
+
+      <div class="block">
+        <div class="block-head">
+          <h2>最近没有直接放行的</h2>
+          <button type="button" class="btn quiet" data-goto="logs">查看全部记录</button>
+        </div>
+        <div id="recent" class="rows"></div>
+      </div>
+    </section>
+
+    <!-- 记录 -->
+    <section class="page" id="page-logs" hidden>
+      <h1>记录</h1>
+      <p class="lead">AI 每次想做的事和检查结果。密码、令牌之类的内容写入前已隐藏。</p>
+      <div class="toolbar">
+        <div class="seg" id="log-filter" role="group" aria-label="按结果筛选">
+          <button type="button" data-value="" aria-pressed="true">全部</button>
+          <button type="button" data-value="deny" aria-pressed="false">拦下</button>
+          <button type="button" data-value="ask" aria-pressed="false">问你</button>
+          <button type="button" data-value="auto_approve" aria-pressed="false">放行</button>
+        </div>
+        <input type="search" id="log-search" placeholder="搜索命令、路径或原因" aria-label="搜索记录" />
+        <button type="button" class="btn" id="log-reload">刷新</button>
+      </div>
+      <div id="log-rows" class="rows"></div>
+    </section>
+
+    <!-- 规则 -->
+    <section class="page" id="page-rules" hidden>
+      <h1>规则</h1>
+      <p class="lead">系统文件、密钥、开机启动项和 Agy Guard 自身始终受保护，这里的设置不能关闭它们。</p>
+      <form id="rules-form" autocomplete="off">
+        <h2>松紧程度</h2>
+        <div class="choices" role="radiogroup" aria-label="松紧程度">
+          <label class="choice"><input type="radio" name="access_profile" value="relaxed" /><span><strong>宽松</strong>日常读写和开发命令直接放行。往外发数据、整盘搜索、看不清内容的命令仍会问你。</span></label>
+          <label class="choice"><input type="radio" name="access_profile" value="strict" /><span><strong>严格</strong>只放行项目内的操作和只读命令，其他都问你。</span></label>
+        </div>
+
+        <h2>特殊情况</h2>
+        <div class="group">
+          <div class="field"><label for="r-bypass">命令要求离开沙盒时<small>离开沙盒后，命令能碰到整台电脑和网络</small></label>
+            <select id="r-bypass" name="bypass_sandbox_policy"><option value="ask">每次问我</option><option value="deny">一律拦下</option><option value="classify">先交给 AI 复核</option></select></div>
+          <div class="field"><label for="r-pause">暂停自动放行期间<small>危险操作在暂停时也照常拦下</small></label>
+            <select id="r-pause" name="pause_action"><option value="ask">每次问我</option><option value="deny">一律拦下</option></select></div>
+          <div class="field"><label for="r-approval">审批方式<small>令牌方式只适合一直以 always-proceed 运行的旧版本</small></label>
+            <select id="r-approval" name="approval_mode"><option value="auto_approve">弹窗确认（推荐）</option><option value="strict-hook">在对话里回复一次性令牌</option></select></div>
+          <div class="field"><label for="r-mode">运行方式<small id="r-mode-note">正常检查每一次操作</small></label>
+            <select id="r-mode" name="mode"><option value="enforce">检查并拦截</option><option value="dry-run">只记录，不拦截</option></select></div>
+        </div>
+
+        <h2>名单</h2>
+        <div class="lists" id="lists"></div>
+      </form>
+      <div class="savebar" id="savebar" hidden>
+        <span>有修改还没保存</span>
+        <button type="button" class="btn" id="rules-reset">放弃修改</button>
+        <button type="button" class="btn primary" id="rules-save">保存规则</button>
+      </div>
+    </section>
+
+    <!-- 试一试 -->
+    <section class="page" id="page-try" hidden>
+      <h1>试一试</h1>
+      <p class="lead">看看某个操作会怎么判。只做判断，不会真的执行。</p>
+      <form id="try-form" class="try">
+        <div class="seg" id="try-tool" role="group" aria-label="操作类型">
+          <button type="button" data-value="run_command" aria-pressed="true">终端命令</button>
+          <button type="button" data-value="read_file" aria-pressed="false">读文件</button>
+          <button type="button" data-value="write_file" aria-pressed="false">写文件</button>
+          <button type="button" data-value="call_mcp_tool" aria-pressed="false">MCP 工具</button>
+        </div>
+        <div class="try-line" id="try-single">
+          <label class="sr" for="try-input">要测试的内容</label>
+          <input type="text" id="try-input" class="mono" spellcheck="false" autocapitalize="off" autocomplete="off" />
+          <button type="submit" class="btn primary">看结果</button>
+        </div>
+        <div class="try-line" id="try-mcp" hidden>
+          <label class="sr" for="try-server">MCP 服务名</label><input type="text" id="try-server" class="mono" placeholder="服务名，如 github" spellcheck="false" autocomplete="off" />
+          <label class="sr" for="try-mcp-tool">工具名</label><input type="text" id="try-mcp-tool" class="mono" placeholder="工具名，如 create_issue" spellcheck="false" autocomplete="off" />
+          <button type="submit" class="btn primary">看结果</button>
+        </div>
+        <label class="check" id="try-bypass-wrap"><input type="checkbox" id="try-bypass" /> 假设它要求离开沙盒</label>
+        <div class="examples" id="examples"><span>例子</span></div>
+        <details><summary>项目目录</summary>
+          <label class="sr" for="try-ws">项目目录</label><input type="text" id="try-ws" class="mono" placeholder="/Users/you/project" spellcheck="false" autocomplete="off" />
+        </details>
+      </form>
+      <div id="try-result" aria-live="polite"></div>
+    </section>
+
+    <!-- 远端 -->
+    <section class="page" id="page-ssh" hidden>
+      <h1>远端</h1>
+      <p class="lead">让 SSH 服务器上的 Antigravity 也由这台 Mac 把关。服务器上只放一个转发脚本，规则、记录和审批都留在本机。</p>
+      <div class="group" id="ssh-form">
+        <div class="field"><label for="ssh-host">服务器<small>沿用本机的 SSH 密钥，不会保存密码</small></label>
+          <span class="pair"><input type="text" id="ssh-host" class="mono" list="ssh-hosts" placeholder="ubuntu@1.2.3.4" spellcheck="false" autocomplete="off" /><datalist id="ssh-hosts"></datalist></span></div>
+        <div class="field"><label for="ssh-fail">连不上这台 Mac 时<small>比如合盖休眠或断网</small></label>
+          <select id="ssh-fail"><option value="ask">在服务器上问我</option><option value="deny">一律拦下</option></select></div>
+        <div class="field"><label for="ssh-port">服务器端口<small>只在服务器本机可访问，被占用时再改</small></label>
+          <input type="number" id="ssh-port" class="mono short" value="17921" min="1024" max="65535" /></div>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn primary" id="ssh-start">连接服务器</button>
+        <button type="button" class="btn danger" id="ssh-remove">移除服务器上的脚本</button>
+      </div>
+      <div id="ssh-message" aria-live="polite"></div>
+      <h2>已连接</h2>
+      <div id="ssh-tunnels" class="rows"></div>
+    </section>
+
+    <!-- 体检 -->
+    <section class="page" id="page-health" hidden>
+      <h1>体检</h1>
+      <p class="lead" id="health-lead"></p>
+      <div id="health-rows" class="rows"></div>
+      <h2>接入</h2>
+      <p class="lead">接入会在 <code>~/.gemini/config/hooks.json</code> 里加一项，原文件先备份，其他 Hook 不受影响。</p>
+      <div class="actions">
+        <button type="button" class="btn primary" id="install">接入 Antigravity</button>
+        <button type="button" class="btn danger" id="uninstall">断开接入</button>
+      </div>
+      <details class="snippet"><summary>手动接入用的配置</summary>
+        <pre class="code" id="hook-snippet"></pre>
+        <button type="button" class="btn" id="copy-hook">复制配置</button>
+      </details>
+    </section>
+  </main>
+</div>
+
+<dialog id="dialog" class="dialog"><h2 id="dialog-title"></h2><p id="dialog-text"></p>
+  <div class="actions"><button type="button" class="btn" id="dialog-no">取消</button><button type="button" class="btn primary" id="dialog-yes"></button></div></dialog>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

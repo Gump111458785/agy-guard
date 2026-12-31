@@ -111,10 +111,25 @@ class AgyGuardTest(unittest.TestCase):
         for bad_cmd in ("sudo rm -rf /", "diskutil eraseDisk JHFS+ X /dev/disk2", "security dump-keychain -d"):
             self.assertEqual(guard_engine.run(self.cmd_payload(bad_cmd))["decision"], "deny")
 
+    def test_relaxed_allows_benign_inline_python_heredoc_but_blocks_dangerous(self):
+        benign = "python3 - <<'PY'\nprint(1 + 2)\nPY"
+        self.assertEqual(guard_engine.run(self.cmd_payload(benign))["decision"], "auto_approve")
+
+        danger = "python3 - <<'PY'\nimport shutil\nshutil.rmtree('/etc')\nPY"
+        self.assertIn(guard_engine.run(self.cmd_payload(danger))["decision"], ("deny", "force_ask"))
+
+        cred = f"python3 - <<'PY'\nprint(open('{HOME}/.ssh/id_rsa').read())\nPY"
+        self.assertEqual(guard_engine.run(self.cmd_payload(cred))["decision"], "deny")
+
+        # Strict mode keeps blocking all inline heredoc interpreters
+        config_loader.save_user_rules({"access_profile": "strict"}, self.rules_file)
+        self.assertEqual(guard_engine.run(self.cmd_payload(benign))["decision"], "deny")
+
     # --- 2. BypassSandbox protection
     def test_bypass_sandbox_safe_cmd_asks_by_default(self):
         out = guard_engine.run(self.cmd_payload("git status", bypass_sandbox=True))
-        self.assertEqual(out["decision"], "ask")
+        # force_ask: plain "ask" is skipped once the user has clicked "Always Allow"
+        self.assertEqual(out["decision"], "force_ask")
         self.assertIn("sandbox-guard", out["reason"])
 
     def test_bypass_sandbox_hard_deny_still_denies(self):
@@ -240,6 +255,8 @@ class AgyGuardTest(unittest.TestCase):
         out_p = guard_engine.run(self.cmd_payload("git status"))
         self.assertEqual(out_p["decision"], "ask")
         self.assertIn("paused", out_p["reason"])
+        # Pausing stops automatic approval, never the hard-deny floor
+        self.assertEqual(guard_engine.run(self.cmd_payload("sudo rm -rf /"))["decision"], "deny")
         cli.main(["resume"])
         out_r = guard_engine.run(self.cmd_payload("git status"))
         self.assertEqual(out_r["decision"], "auto_approve")
@@ -290,6 +307,9 @@ class AgyGuardTest(unittest.TestCase):
             raw_req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8") + raw_body
 
             class _FakeConn:
+                def settimeout(self, _):
+                    pass
+
                 def __init__(self, data: bytes):
                     self._r = io.BytesIO(data)
                     self._w = io.BytesIO()
@@ -312,19 +332,27 @@ class AgyGuardTest(unittest.TestCase):
                 resp_headers[k.strip()] = v.strip()
             return status, resp_headers, resp_body
 
-        # GET / returns CSP + X-Frame-Options + CSRF token
+        # GET / returns a strict CSP and no secret of any kind
         st, hdrs, html = call_handler("GET", "/", {})
         self.assertEqual(st, 200)
         self.assertEqual(hdrs.get("X-Frame-Options"), "DENY")
-        self.assertIn("default-src 'self'", hdrs.get("Content-Security-Policy", ""))
-        self.assertIn(token, html)
+        self.assertIn("default-src 'none'", hdrs.get("Content-Security-Policy", ""))
+        self.assertNotIn("unsafe-inline", hdrs.get("Content-Security-Policy", ""))
+        self.assertNotIn(token, html)
 
-        # POST without CSRF token -> 403
+        # Reading needs the session as well as writing
+        for path in ("/api/doctor", "/api/logs", "/api/rules", "/api/stats", "/api/ssh/pending"):
+            self.assertEqual(call_handler("GET", path, {})[0], 401, path)
+        self.assertEqual(call_handler("GET", "/api/rules", {"X-Guard-Token": token})[0], 200)
+
+        # POST without session -> 403
         st, _, _ = call_handler("POST", "/api/check", {}, {"command": "git status"})
         self.assertEqual(st, 403)
 
-        # Invalid Host -> 403 (DNS rebinding guard)
-        st, _, _ = call_handler("GET", "/api/doctor", {"Host": "evil.example"})
+        # Invalid Host or foreign Origin -> 403 (DNS rebinding / cross-site requests)
+        st, _, _ = call_handler("GET", "/api/doctor", {"Host": "evil.example", "X-Guard-Token": token})
+        self.assertEqual(st, 403)
+        st, _, _ = call_handler("POST", "/api/pause", {"Origin": "https://evil.example", "X-Guard-Token": token}, {})
         self.assertEqual(st, 403)
 
         # Valid POST /api/check blocks diskutil
@@ -379,8 +407,9 @@ class AgyGuardTest(unittest.TestCase):
         st_csrf, _, _ = call_handler("POST", "/api/install", {}, {"mode": "auto_approve", "workspace": self.ws})
         self.assertEqual(st_csrf, 403)
 
-        # HTML includes one-click install button
-        self.assertIn("one-click-install-btn", html)
+        # Invalid values are refused instead of bricking the engine
+        st_bad, _, _ = call_handler("POST", "/api/rules", {"X-Guard-Token": token}, {"mode": "off"})
+        self.assertEqual(st_bad, 400)
 
     # --- 11. Workspace install / uninstall preserves other hooks
     def test_workspace_install_and_uninstall_preserves_other_hooks(self):

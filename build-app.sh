@@ -14,8 +14,9 @@ SDK=""
 for cand in \
   /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk \
   /Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk \
+  "$(xcrun --show-sdk-path 2>/dev/null || true)" \
   /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk; do
-  if [ -d "$cand" ]; then
+  if [ -n "$cand" ] && [ -d "$cand" ]; then
     SDK="$cand"
     break
   fi
@@ -39,7 +40,7 @@ cp "$DIR/agy-guard" "$RUNTIME/agy-guard"
 chmod +x "$RUNTIME/hook.sh" "$RUNTIME/agy-guard"
 
 # 2. Generate crisp AppIcon.icns via CoreGraphics/AppKit
-TMP_ICON_DIR="$(mktemp -d /tmp/agy_guard_icon.XXXXXX)"
+TMP_ICON_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agy_guard_icon.XXXXXX")"
 trap 'rm -rf "$TMP_ICON_DIR"' EXIT
 swiftc -sdk "$SDK" "$DIR/macos_app/make_icon.swift" -o "$TMP_ICON_DIR/make_icon"
 "$TMP_ICON_DIR/make_icon" "$TMP_ICON_DIR/icon_1024.png"
@@ -77,9 +78,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key>
   <string>local.agyguard.app</string>
   <key>CFBundleVersion</key>
-  <string>1.0.0</string>
+  <string>1.1.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>1.1.0</string>
   <key>CFBundleExecutable</key>
   <string>AgyGuard</string>
   <key>CFBundleIconFile</key>
@@ -102,7 +103,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true
+  # Ad-hoc signature with the hardened runtime: no code injection into the approval window.
+  codesign --force --deep --options runtime -s - "$APP" >/dev/null 2>&1 || codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true
 fi
 
 touch "$APP"
