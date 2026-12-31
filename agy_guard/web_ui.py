@@ -31,7 +31,8 @@ from .config_loader import (
     save_user_rules,
 )
 from .engine import _map_output_decision, decide
-from .store import compute_stats, read_audit_records
+from .remote import TunnelManager, control_remote, deploy_remote, list_ssh_hosts
+from .store import Store, compute_stats, read_audit_records
 
 _HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -176,6 +177,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       <button id="one-click-install-btn" class="primary" style="padding:10px 20px;font-size:14px">一键接入 Antigravity</button>
     </div>
   </div>
+  <div id="pending-banner" class="card" style="display:none;border-color:rgba(245,158,11,.65);background:linear-gradient(135deg,rgba(245,158,11,.16),rgba(56,189,248,.08))">
+    <div style="font-size:14px;font-weight:700;margin-bottom:8px;color:#fcd34d">有 SSH 远端请求等待你一键审批</div>
+    <div id="pending-banner-list"></div>
+  </div>
   <div class="kpis">
     <div class="kpi"><div class="label">近 7 天总调用</div><div class="val" id="kpi-total">0</div></div>
     <div class="kpi"><div class="label">自动放行 (auto_approve / allow)</div><div class="val" style="color:var(--ok)" id="kpi-allow">0</div></div>
@@ -186,6 +191,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   <div class="tabs">
     <button class="tab active" data-tab="tester">策略沙盒测试</button>
+    <button class="tab" data-tab="ssh">SSH 远端（隧道反串）<span id="pending-badge" class="badge ask" style="display:none;margin-left:6px">0</span></button>
     <button class="tab" data-tab="logs">审计日志</button>
     <button class="tab" data-tab="rules">规则与模式设置</button>
     <button class="tab" data-tab="doctor">健康检查与接入</button>
@@ -232,6 +238,60 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         <button data-preset="defaults write com.apple.dock foo bar">试试 defaults write</button>
       </div>
       <div id="test-result" class="result-box" style="display:none"></div>
+    </div>
+  </section>
+
+  <section id="tab-ssh" class="section">
+    <div class="card">
+      <h2>SSH 远端部署与反向隧道（隧道反串）</h2>
+      <div class="hint" style="margin-top:0;margin-bottom:10px">
+        通过 <code>ssh -N -R 127.0.0.1:&lt;远端端口&gt;:127.0.0.1:&lt;本机端口&gt;</code> 建立仅绑定回环地址的加密隧道（带随机 Token 校验），
+        将远端 SSH 服务器上的灰区审批请求实时反传回本机 <b>Agy Guard</b> 一键放行/拒绝；高危命令仍在远端本地直接硬拦截。
+      </div>
+      <div class="grid-2">
+        <div>
+          <label>从 ~/.ssh/config 选择主机</label>
+          <select id="ssh-host-select"><option value="">（手动输入或刷新）</option></select>
+        </div>
+        <div>
+          <label>SSH 主机名 / user@host</label>
+          <input type="text" id="ssh-host" placeholder="例如：my-gpu-server 或 ubuntu@1.2.3.4" />
+        </div>
+        <div>
+          <label>远端回连端口 (127.0.0.1)</label>
+          <input type="text" id="ssh-remote-port" value="17921" />
+        </div>
+        <div>
+          <label>远端审批模式</label>
+          <select id="ssh-mode">
+            <option value="auto_approve">auto_approve（推荐：保留沙盒 + 灰区反传本机）</option>
+            <option value="strict-hook">strict-hook（兼容 always-proceed）</option>
+          </select>
+        </div>
+      </div>
+      <div class="inline">
+        <button class="primary" id="ssh-deploy-tunnel-btn">一键部署并开启反向隧道</button>
+        <button id="ssh-tunnel-only-btn">仅开启反向隧道</button>
+        <button id="ssh-deploy-only-btn">仅部署/更新远端</button>
+        <button id="ssh-refresh-hosts-btn">刷新 SSH 列表</button>
+      </div>
+      <div class="inline">
+        <button data-ssh-ctrl="status">远端自检</button>
+        <button data-ssh-ctrl="pause">远端暂停</button>
+        <button data-ssh-ctrl="resume">远端恢复</button>
+        <button class="danger" data-ssh-ctrl="uninstall">卸载远端 Hook</button>
+      </div>
+      <div id="ssh-output" class="result-box" style="display:none"></div>
+    </div>
+
+    <div class="card">
+      <h2>活动中的反向隧道</h2>
+      <div id="ssh-tunnels-list" class="hint">暂无活动隧道</div>
+    </div>
+
+    <div class="card">
+      <h2>待审批远端请求</h2>
+      <div id="ssh-pending-list" class="hint">暂无待审批请求</div>
     </div>
   </section>
 
@@ -464,11 +524,12 @@ async function loadLogs() {
     const tgt = args.CommandLine || args.Path || args.TargetFile || (args.ServerName ? args.ServerName + "/" + (args.ToolName || "") : "");
     const ts = (r.ts || "").slice(0, 19).replace("T", " ");
     const bp = r.bypass_sandbox ? ' <span class="badge ask">BypassSandbox</span>' : "";
+    const rh = r.remote_host ? ` <span class="badge" style="background:rgba(56,189,248,.16);color:#7dd3fc">SSH:${esc(r.remote_host)}</span>` : "";
     return `<tr>
       <td class="mono" style="white-space:nowrap;color:var(--muted)">${esc(ts)}</td>
       <td><span class="badge ${esc(r.decision)}">${esc(r.decision)}</span></td>
       <td class="mono">${esc(r.layer)}</td>
-      <td class="mono">${esc(r.tool)}${bp}</td>
+      <td class="mono">${esc(r.tool)}${bp}${rh}</td>
       <td class="mono">${esc(tgt)}</td>
       <td style="color:var(--muted)">${esc(r.reason)}</td>
       <td class="mono">${esc(r.latency_ms ?? "")}ms</td>
@@ -572,6 +633,144 @@ document.getElementById("quit-btn").addEventListener("click", async () => {
   document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;color:#8ea0bf;font-family:var(--font)">控制台已关闭，你可以关掉此标签页。已接入的 Hook 仍会继续保护 Antigravity。</div>';
 });
 
+// ---- SSH remote & reverse tunnel UI
+let lastPendingCount = 0;
+function showSshOut(obj, isErr) {
+  const el = document.getElementById("ssh-output");
+  el.style.display = "block";
+  el.style.borderColor = isErr ? "var(--bad)" : "var(--ok)";
+  el.textContent = typeof obj === "string" ? obj : JSON.stringify(obj, null, 2);
+}
+
+async function loadSshHosts() {
+  const res = await apiGet("/api/ssh/hosts");
+  const sel = document.getElementById("ssh-host-select");
+  const hosts = res.hosts || [];
+  sel.innerHTML = '<option value="">（手动输入或选择）</option>' + hosts.map(h => `<option value="${esc(h)}">${esc(h)}</option>`).join("");
+}
+document.getElementById("ssh-host-select").addEventListener("change", e => {
+  if (e.target.value) document.getElementById("ssh-host").value = e.target.value;
+});
+document.getElementById("ssh-refresh-hosts-btn").addEventListener("click", async () => {
+  await loadSshHosts(); toast("已刷新 ~/.ssh/config 主机列表");
+});
+
+function getSshParams() {
+  return {
+    host: document.getElementById("ssh-host").value.trim(),
+    remote_port: parseInt(document.getElementById("ssh-remote-port").value.trim() || "17921", 10),
+    mode: document.getElementById("ssh-mode").value,
+  };
+}
+
+document.getElementById("ssh-deploy-tunnel-btn").addEventListener("click", async () => {
+  const p = getSshParams();
+  if (!p.host) return toast("请先填写或选择 SSH 主机");
+  showSshOut("正在通过 SSH 部署并建立反向隧道...", false);
+  const r = await apiPost("/api/ssh/tunnel/start", { ...p, auto_deploy: true });
+  showSshOut(r, !r.ok);
+  toast(r.ok ? "已部署并开启反向隧道！" : ("失败: " + (r.error || "")));
+  pollSsh();
+});
+document.getElementById("ssh-tunnel-only-btn").addEventListener("click", async () => {
+  const p = getSshParams();
+  if (!p.host) return toast("请先填写或选择 SSH 主机");
+  const r = await apiPost("/api/ssh/tunnel/start", { ...p, auto_deploy: false });
+  showSshOut(r, !r.ok);
+  toast(r.ok ? "反向隧道已开启" : ("失败: " + (r.error || "")));
+  pollSsh();
+});
+document.getElementById("ssh-deploy-only-btn").addEventListener("click", async () => {
+  const p = getSshParams();
+  if (!p.host) return toast("请先填写或选择 SSH 主机");
+  const r = await apiPost("/api/ssh/deploy", p);
+  showSshOut(r, !r.ok);
+  toast(r.ok ? "远端部署完成" : ("失败: " + (r.error || "")));
+});
+
+document.querySelectorAll("[data-ssh-ctrl]").forEach(btn => {
+  btn.addEventListener("click", async () => {
+    const p = getSshParams();
+    if (!p.host) return toast("请先填写或选择 SSH 主机");
+    const action = btn.dataset.sshCtrl;
+    if (action === "uninstall" && !confirm(`确定卸载远端 ${p.host} 上的 agy-guard Hook 吗？`)) return;
+    const r = await apiPost("/api/ssh/control", { host: p.host, action });
+    showSshOut(r, !r.ok);
+    toast(r.ok ? `远端 ${action} 成功` : ("失败: " + (r.error || "")));
+  });
+});
+
+function renderPendingItems(items) {
+  if (!items.length) return '<span class="hint">暂无待审批请求</span>';
+  return items.map(it => {
+    const args = it.args || {};
+    const tgt = args.CommandLine || args.Path || (args.ServerName ? args.ServerName + "/" + (args.ToolName || "") : "");
+    return `<div style="padding:12px;border:1px solid var(--border);border-radius:10px;background:var(--bg);margin-bottom:8px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+        <div>
+          <span class="badge" style="background:rgba(56,189,248,.16);color:#7dd3fc">SSH:${esc(it.host)}</span>
+          <strong style="margin-left:6px;font-family:var(--mono);font-size:12.5px">${esc(it.tool)}</strong>
+          ${it.bypass_sandbox ? '<span class="badge ask" style="margin-left:6px">BypassSandbox</span>' : ''}
+          <span class="hint" style="margin-left:8px">剩余 ${esc(it.remaining_s)}s</span>
+        </div>
+        <div class="inline" style="margin:0">
+          <button class="success" onclick="resolvePending('${esc(it.id)}','allow')">批准一次</button>
+          <button class="danger" onclick="resolvePending('${esc(it.id)}','deny')">拒绝</button>
+        </div>
+      </div>
+      <div class="mono" style="margin-top:8px;font-size:12.5px;color:var(--text);word-break:break-all">${esc(tgt)}</div>
+      <div class="hint" style="margin-top:4px">${esc(it.reason)} · cwd: ${esc(it.cwd || '')}</div>
+    </div>`;
+  }).join("");
+}
+
+window.resolvePending = async (id, decision) => {
+  const r = await apiPost("/api/ssh/resolve", { id, decision });
+  toast(r.ok ? (decision === "allow" ? "已批准远端执行一次" : "已拒绝远端请求") : "请求已过期或已处理");
+  pollSsh();
+};
+
+async function pollSsh() {
+  try {
+    const [st, pend] = await Promise.all([apiGet("/api/ssh/status"), apiGet("/api/ssh/pending")]);
+    const tunnels = st.tunnels || [];
+    const tl = document.getElementById("ssh-tunnels-list");
+    tl.innerHTML = tunnels.length
+      ? tunnels.map(t => `<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border)">
+          <span class="mono" style="color:var(--text)"><strong>${esc(t.host)}</strong> &nbsp; 127.0.0.1:${esc(t.remote_port)} ⇄ 本机:${esc(t.local_port)}</span>
+          <button class="danger" onclick="stopTunnel('${esc(t.host)}')">断开隧道</button>
+        </div>`).join("")
+      : '<span class="hint">暂无活动隧道</span>';
+
+    const items = pend.pending || [];
+    const badge = document.getElementById("pending-badge");
+    const banner = document.getElementById("pending-banner");
+    if (items.length > 0) {
+      badge.textContent = items.length; badge.style.display = "inline-block";
+      banner.style.display = "block";
+      document.getElementById("pending-banner-list").innerHTML = renderPendingItems(items);
+      if (items.length > lastPendingCount && window.webkit?.messageHandlers?.agyAttention) {
+        window.webkit.messageHandlers.agyAttention.postMessage({ count: items.length });
+      }
+    } else {
+      badge.style.display = "none";
+      banner.style.display = "none";
+    }
+    lastPendingCount = items.length;
+    document.getElementById("ssh-pending-list").innerHTML = renderPendingItems(items);
+  } catch (e) {}
+}
+
+window.stopTunnel = async (host) => {
+  await apiPost("/api/ssh/tunnel/stop", { host });
+  toast("已断开隧道: " + host);
+  pollSsh();
+};
+
+loadSshHosts();
+pollSsh();
+setInterval(pollSsh, 1500);
+
 refreshAll();
 </script>
 </body>
@@ -579,7 +778,9 @@ refreshAll();
 """
 
 
-def make_handler(csrf_token: str, allowed_hosts: set[str], shutdown_cb=None):
+def make_handler(csrf_token: str, allowed_hosts: set[str], shutdown_cb=None, tunnel_mgr: TunnelManager | None = None):
+    mgr = tunnel_mgr or TunnelManager(lambda: 0)
+
     class GuardHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             return  # quiet
@@ -650,9 +851,55 @@ def make_handler(csrf_token: str, allowed_hosts: set[str], shutdown_cb=None):
             if path == "/api/rules":
                 return self._send_json(load_user_rules())
 
+            if path == "/api/ssh/hosts":
+                return self._send_json({"hosts": list_ssh_hosts()})
+
+            if path == "/api/ssh/status":
+                return self._send_json({"tunnels": mgr.status()})
+
+            if path == "/api/ssh/pending":
+                return self._send_json({"pending": mgr.list_pending()})
+
             return self._send_json({"error": "not found"}, 404)
 
         def do_POST(self):
+            path = urllib.parse.urlsplit(self.path).path
+
+            # Authenticated SSH reverse-tunnel endpoints (use per-tunnel CSPRNG X-Tunnel-Token)
+            if path in ("/tunnel/request_approval", "/tunnel/event"):
+                tok = self.headers.get("X-Tunnel-Token") or ""
+                matched_host = mgr.verify_token(tok)
+                if not matched_host:
+                    return self._send_json({"error": "invalid tunnel token"}, 403)
+                length = int(self.headers.get("Content-Length") or "0")
+                if length > 200_000:
+                    return self._send_json({"error": "payload too large"}, 413)
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                    if not isinstance(body, dict):
+                        raise ValueError("JSON object expected")
+                except Exception as e:
+                    return self._send_json({"error": f"invalid JSON: {e}"}, 400)
+
+                if path == "/tunnel/event":
+                    try:
+                        cfg, version, _ = load_policy([])
+                        audit_dir = os.environ.get("AGY_GUARD_AUDIT_DIR") or cfg.get("audit", {}).get("dir", AUDIT_DIR_DEFAULT)
+                        state_dir = os.environ.get("AGY_GUARD_STATE_DIR") or cfg.get("cache", {}).get("dir", os.path.dirname(audit_dir))
+                        st = Store(state_dir, audit_dir, 24, version)
+                        body["remote_host"] = matched_host
+                        conv = str(body.get("conversation_id") or f"ssh-{matched_host}")
+                        st.audit(conv, body)
+                    except Exception:
+                        pass
+                    return self._send_json({"ok": True})
+
+                # /tunnel/request_approval — blocks until user clicks Approve/Deny on Mac
+                timeout_s = min(float(body.get("timeout_s", 45)), 50.0)
+                res = mgr.create_and_wait(matched_host, body, timeout_s=timeout_s)
+                return self._send_json(res)
+
             if not self._valid_host():
                 return self._send_json({"error": "invalid host"}, 403)
             if self.headers.get("X-Guard-Token") != csrf_token:
@@ -751,9 +998,54 @@ def make_handler(csrf_token: str, allowed_hosts: set[str], shutdown_cb=None):
 
             if path == "/api/shutdown":
                 import threading
+                mgr.stop_all()
                 if shutdown_cb is not None:
                     threading.Thread(target=shutdown_cb, daemon=True).start()
                 return self._send_json({"ok": True})
+
+            if path == "/api/ssh/deploy":
+                try:
+                    res = deploy_remote(
+                        str(body.get("host") or ""),
+                        mode=str(body.get("mode") or "auto_approve"),
+                        remote_port=int(body.get("remote_port") or 17921),
+                    )
+                    return self._send_json(res)
+                except Exception as e:
+                    return self._send_json({"ok": False, "error": str(e)}, 400)
+
+            if path == "/api/ssh/tunnel/start":
+                try:
+                    res = mgr.start_tunnel(
+                        str(body.get("host") or ""),
+                        remote_port=int(body.get("remote_port") or 17921),
+                        auto_deploy=bool(body.get("auto_deploy")),
+                        mode=str(body.get("mode") or "auto_approve"),
+                    )
+                    return self._send_json(res)
+                except Exception as e:
+                    return self._send_json({"ok": False, "error": str(e)}, 400)
+
+            if path == "/api/ssh/tunnel/stop":
+                try:
+                    res = mgr.stop_tunnel(str(body.get("host") or ""))
+                    return self._send_json(res)
+                except Exception as e:
+                    return self._send_json({"ok": False, "error": str(e)}, 400)
+
+            if path == "/api/ssh/control":
+                try:
+                    res = control_remote(str(body.get("host") or ""), str(body.get("action") or ""))
+                    return self._send_json(res)
+                except Exception as e:
+                    return self._send_json({"ok": False, "error": str(e)}, 400)
+
+            if path == "/api/ssh/resolve":
+                try:
+                    ok = mgr.resolve(str(body.get("id") or ""), str(body.get("decision") or ""), str(body.get("note") or ""))
+                    return self._send_json({"ok": ok})
+                except Exception as e:
+                    return self._send_json({"ok": False, "error": str(e)}, 400)
 
             return self._send_json({"error": "not found"}, 404)
 
@@ -788,11 +1080,14 @@ def serve_ui(port: int = 17891, open_browser: bool = False, print_ready: bool = 
 
     # Bind first so port=0 resolves to the actual OS-assigned port
     allowed_hosts: set[str] = set()
+    port_holder = [0]
+    tunnel_mgr = TunnelManager(lambda: port_holder[0])
     server = http.server.ThreadingHTTPServer(
         ("127.0.0.1", port),
-        make_handler(token, allowed_hosts, shutdown_cb=_shutdown),
+        make_handler(token, allowed_hosts, shutdown_cb=_shutdown, tunnel_mgr=tunnel_mgr),
     )
     actual_port = server.server_address[1]
+    port_holder[0] = actual_port
     allowed_hosts.add(f"127.0.0.1:{actual_port}")
     allowed_hosts.add(f"localhost:{actual_port}")
     server_holder.append(server)
@@ -809,4 +1104,5 @@ def serve_ui(port: int = 17891, open_browser: bool = False, print_ready: bool = 
     except KeyboardInterrupt:
         print("\nShutting down Agy Guard Console.")
     finally:
+        tunnel_mgr.stop_all()
         server.server_close()

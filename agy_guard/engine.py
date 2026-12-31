@@ -35,6 +35,11 @@ from .config_loader import (
     load_policy,
 )
 from .policy import Decision, Engine, canonical_command_name
+from .remote import (
+    load_local_tunnel_config,
+    request_tunnel_approval,
+    send_tunnel_audit_event,
+)
 from .store import Store
 
 
@@ -321,6 +326,33 @@ def decide(
                         token = store.create_approval(conv, tool, norm, cwd) if store else "TOKEN"
                         d = Decision("deny", "classifier-error", f"policy classifier unavailable ({str(e)[:100]}); reply '> agy-approve {token}' in chat to proceed", "classifier-error", "classifier-error")
 
+    # Remote SSH reverse tunnel one-click approval (ONLY for ask/grey-zone; NEVER overrides hard_deny!)
+    if d.decision == "ask" and os.environ.get("AGY_GUARD_NO_TUNNEL") != "1":
+        tcfg = load_local_tunnel_config()
+        if tcfg is not None:
+            tres = request_tunnel_approval(
+                tcfg,
+                tool=tool,
+                args=args,
+                cwd=cwd,
+                workspace=engine.ws_roots,
+                reason=d.reason,
+                layer=d.layer,
+                bypass_sandbox=bypass_sandbox,
+                conversation_id=conv,
+            )
+            if isinstance(tres, dict):
+                tdec = tres.get("decision")
+                treason = str(tres.get("reason") or "")
+                if tdec == "allow":
+                    d = Decision("allow", "remote_approval", f"approved on Mac console: {treason or d.reason}", d.category, d.intent)
+                    details["remote_decision"] = "allow"
+                elif tdec == "deny":
+                    d = Decision("deny", "remote_approval", f"denied on Mac console: {treason or d.reason}", "remote-deny", d.intent)
+                    details["remote_decision"] = "deny"
+                else:
+                    details["remote_decision"] = tdec or "timeout"
+
     # Escalation on repeated hard denials in the same conversation
     if d.decision == "deny" and store is not None:
         esc = cfg.get("escalation", {})
@@ -405,6 +437,15 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
             store.audit(conv, record)
         except Exception as e:
             sys.stderr.write(f"agy-guard: audit write failed: {e}\n")
+
+    # Best-effort audit sync back to Mac over SSH reverse tunnel
+    if os.environ.get("AGY_GUARD_NO_TUNNEL") != "1":
+        try:
+            tcfg = load_local_tunnel_config()
+            if tcfg is not None:
+                send_tunnel_audit_event(tcfg, record)
+        except Exception:
+            pass
 
     out: dict[str, Any] = {"decision": final}
     if final not in ("allow", "auto_approve") or dry:
