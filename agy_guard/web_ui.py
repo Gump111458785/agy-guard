@@ -166,7 +166,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="header-actions">
     <span id="hook-pill" class="pill warn">未接入</span>
     <span id="status-pill" class="pill">加载中...</span>
-    <span id="mode-pill" class="pill">auto_approve</span>
+    <select id="header-profile" style="width:auto;padding:6px 10px;font-family:var(--font);font-size:12.5px;font-weight:600" title="放行档位">
+      <option value="relaxed">档位：宽松日常（允许读写）</option>
+      <option value="strict">档位：严格沙盒</option>
+    </select>
     <button id="toggle-pause-btn" class="danger">暂停自动放行</button>
     <button id="refresh-btn">刷新</button>
     <button id="quit-btn" title="关闭后台控制台进程">退出</button>
@@ -324,6 +327,13 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       <h2>运行策略与用户规则（只叠加，无法关闭内置硬黑名单）</h2>
       <div class="grid-2">
         <div>
+          <label>放行档位 (access_profile)</label>
+          <select id="rule-access-profile">
+            <option value="relaxed">宽松日常（推荐：允许 Antigravity 正常读写与常见开发命令，仍硬拦系统/凭据/破坏操作）</option>
+            <option value="strict">严格沙盒（仅自动放行工作区/只读，其余转人工确认）</option>
+          </select>
+        </div>
+        <div>
           <label>审批模式 (approval_mode)</label>
           <select id="rule-approval-mode">
             <option value="auto_approve">auto_approve（推荐：保持 Antigravity Auto 模式与沙盒）</option>
@@ -462,10 +472,6 @@ async function refreshAll() {
     sp.textContent = "防护运行中"; sp.className = "pill ok";
     tb.textContent = "暂停自动放行"; tb.className = "danger";
   }
-  const mp = document.getElementById("mode-pill");
-  mp.textContent = doc.mode === "dry-run" ? `${doc.approval_mode} · DRY-RUN` : doc.approval_mode;
-  mp.className = doc.mode === "dry-run" ? "pill warn" : "pill";
-
   const hookCheck = (doc.checks || []).find(c => c.name === "hooks_json");
   const installed = !!(hookCheck && hookCheck.ok);
   const hp = document.getElementById("hook-pill");
@@ -473,6 +479,10 @@ async function refreshAll() {
   hp.className = installed ? "pill ok" : "pill warn";
   document.getElementById("onboard-banner").style.display = installed ? "none" : "block";
   document.getElementById("doctor-uninstall-btn").style.display = installed ? "inline-block" : "none";
+
+  const prof = rules.access_profile || "relaxed";
+  document.getElementById("header-profile").value = prof;
+  document.getElementById("rule-access-profile").value = prof;
 
   const dec = st.decisions || {};
   document.getElementById("kpi-total").textContent = st.total || 0;
@@ -584,6 +594,7 @@ document.getElementById("run-test-btn").addEventListener("click", async () => {
 
 document.getElementById("save-rules-btn").addEventListener("click", async () => {
   const body = {
+    access_profile: document.getElementById("rule-access-profile").value,
     approval_mode: document.getElementById("rule-approval-mode").value,
     mode: document.getElementById("rule-mode").value,
     bypass_sandbox_policy: document.getElementById("rule-bypass").value,
@@ -605,6 +616,19 @@ document.getElementById("toggle-pause-btn").addEventListener("click", async () =
   await apiPost(paused ? "/api/resume" : "/api/pause", {});
   toast(paused ? "已恢复自动防护" : "已暂停自动放行");
   refreshAll();
+});
+
+document.getElementById("header-profile").addEventListener("change", async (e) => {
+  const next = e.target.value;
+  const cur = await apiGet("/api/rules");
+  cur.access_profile = next;
+  const r = await apiPost("/api/rules", cur);
+  if (r.ok) {
+    toast(next === "relaxed" ? "已切换：宽松日常（允许正常读写与开发命令）" : "已切换：严格沙盒");
+    refreshAll();
+  } else {
+    toast("切换失败: " + (r.error || ""));
+  }
 });
 
 document.getElementById("refresh-btn").addEventListener("click", refreshAll);

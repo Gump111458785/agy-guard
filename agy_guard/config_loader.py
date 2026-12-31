@@ -30,6 +30,7 @@ WS_POLICY_RELS = (
 )
 WS_ALLOWED_SECTIONS = {"hard_deny", "fast_allow", "paths", "workspace", "tools"}
 USER_MUTABLE_KEYS = {
+    "access_profile",
     "approval_mode",
     "mode",
     "unknown_tool",
@@ -297,6 +298,10 @@ def merge_policy(base: Any, layer: Any) -> Any:
 
 def _default_guard_settings() -> dict[str, Any]:
     return {
+        # "relaxed" (default, 宽松日常): allow normal Antigravity read/write/access & dev commands,
+        #   while ALWAYS enforcing Layer 1 hard-deny for system, credentials, persistence & destructive ops.
+        # "strict" (严格沙盒): only fast-allow read-only/workspace-scoped ops; ask for everything else.
+        "access_profile": "relaxed",
         # "auto_approve" (recommended: stay in Antigravity Auto mode, keep sandbox-exec!)
         # or "strict-hook" (upstream always-proceed mode: allow/deny + token approval)
         "approval_mode": "auto_approve",
@@ -389,6 +394,7 @@ def load_user_rules(path: str | None = None) -> dict[str, Any]:
     target = path or os.environ.get("AGY_GUARD_USER_RULES", USER_RULES_JSON)
     if not os.path.exists(target):
         return {
+            "access_profile": "relaxed",
             "approval_mode": "auto_approve",
             "mode": "enforce",
             "bypass_sandbox_policy": "ask",

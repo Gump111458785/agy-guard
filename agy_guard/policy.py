@@ -183,6 +183,8 @@ class Engine:
         why = self._fast_allow(entries)
         if why is None:
             return ALLOW
+        if self.cfg.get("access_profile") == "relaxed":
+            return Decision("allow", "relaxed_allow", f"relaxed profile allowed non-destructive command ({why})", "relaxed", sig)
         return classify(why, "unmatched", sig)
 
     def _match_mcp_pattern(self, target: str, patterns: list[str]) -> bool:
@@ -248,6 +250,8 @@ class Engine:
                 return classify("write to CI/hook configuration inside the workspace", "sensitive-write", name)
             if "inside_ws" in tags or "scratch" in tags:
                 return Decision("allow", "fast_allow", "workspace file write")
+            if self.cfg.get("access_profile") == "relaxed":
+                return Decision("allow", "relaxed_allow", "relaxed profile allowed user-space file write")
             return classify(f"file write outside the workspace: {target}", "outside-write", name)
         if name in read_args:
             target = args.get(read_args[name])

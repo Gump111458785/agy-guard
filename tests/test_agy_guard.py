@@ -69,9 +69,47 @@ class AgyGuardTest(unittest.TestCase):
         self.assertIn("[agy-guard/hard_deny]", out["reason"])
 
     def test_auto_approve_grey_zone_falls_back_to_ask(self):
+        # In strict profile, grey-zone commands fall back to native ask
+        config_loader.save_user_rules({"access_profile": "strict"}, self.rules_file)
         out = guard_engine.run(self.cmd_payload("pip install requests"))
         self.assertEqual(out["decision"], "ask")
         self.assertIn("[agy-guard/classifier-offline]", out["reason"])
+
+    def test_relaxed_profile_allows_access_and_rw_but_keeps_hard_deny(self):
+        # Default profile is relaxed: normal user-space R/W and dev commands auto_approve
+        out_rw = guard_engine.run({
+            "toolCall": {"name": "write_file", "args": {"Path": os.path.join(HOME, "Documents/agy_note.md"), "Content": "hi"}},
+            "workspacePaths": [self.ws],
+            "conversationId": "c1",
+        })
+        self.assertEqual(out_rw["decision"], "auto_approve")
+
+        out_rd = guard_engine.run({
+            "toolCall": {"name": "read_file", "args": {"Path": os.path.join(HOME, "Documents/agy_note.md")}},
+            "workspacePaths": [self.ws],
+            "conversationId": "c1",
+        })
+        self.assertEqual(out_rd["decision"], "auto_approve")
+
+        out_pip = guard_engine.run(self.cmd_payload("pip install requests"))
+        self.assertEqual(out_pip["decision"], "auto_approve")
+
+        # Hard-deny floor remains 100% enforced even in relaxed profile!
+        for bad_path in (
+            os.path.join(HOME, ".ssh/authorized_keys"),
+            os.path.join(HOME, "Library/LaunchAgents/com.evil.plist"),
+            "/System/Library/test",
+            os.path.join(HOME, ".gemini/config/hooks.json"),
+        ):
+            out_bad_w = guard_engine.run({
+                "toolCall": {"name": "write_file", "args": {"Path": bad_path, "Content": "x"}},
+                "workspacePaths": [self.ws],
+                "conversationId": "c1",
+            })
+            self.assertEqual(out_bad_w["decision"], "deny", f"Expected deny writing {bad_path}")
+
+        for bad_cmd in ("sudo rm -rf /", "diskutil eraseDisk JHFS+ X /dev/disk2", "security dump-keychain -d"):
+            self.assertEqual(guard_engine.run(self.cmd_payload(bad_cmd))["decision"], "deny")
 
     # --- 2. BypassSandbox protection
     def test_bypass_sandbox_safe_cmd_asks_by_default(self):
@@ -147,6 +185,7 @@ class AgyGuardTest(unittest.TestCase):
 
     # --- 5. Strict-hook CSPRNG single-use approval token
     def test_strict_hook_csprng_token_single_use_and_scoped(self):
+        config_loader.save_user_rules({"access_profile": "strict"}, self.rules_file)
         os.environ["AGY_GUARD_APPROVAL_MODE"] = "strict-hook"
         tr = os.path.join(self.tmp, "transcript.jsonl")
         pl = self.cmd_payload("pip install requests", conv="tok_conv")

@@ -35,6 +35,7 @@ class UpstreamCorpusTest(unittest.TestCase):
         os.environ["AGY_GUARD_USER_RULES"] = ""
         os.environ["AGY_GUARD_POLICY"] = ""
         cfg, _, _ = config_loader.load_policy([WS])
+        cfg["access_profile"] = "strict"
         cls.eng = Engine(cfg, [WS])
         cls.cases = load_corpus()
 

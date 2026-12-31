@@ -33,6 +33,8 @@ class RemoteTunnelTest(unittest.TestCase):
         os.environ["AGY_GUARD_AUDIT_DIR"] = self.audit_dir
         os.environ["AGY_GUARD_USER_POLICY"] = ""
         os.environ["AGY_GUARD_USER_RULES"] = os.path.join(self.tmp, "rules.json")
+        with open(os.environ["AGY_GUARD_USER_RULES"], "w", encoding="utf-8") as fh:
+            json.dump({"access_profile": "strict"}, fh)
         os.environ["AGY_GUARD_POLICY"] = ""
         os.environ["AGY_GUARD_NO_CLASSIFIER"] = "1"
         os.environ["AGY_GUARD_TUNNEL_CONFIG"] = self.tunnel_cfg
