@@ -31,7 +31,13 @@ from .config_loader import (
     save_user_rules,
 )
 from .engine import _map_output_decision, decide
-from .remote import TunnelManager, control_remote, deploy_remote, list_ssh_hosts
+from .remote import (
+    TunnelManager,
+    control_remote,
+    deploy_remote,
+    list_ssh_hosts,
+    uninstall_thin_forwarder,
+)
 from .store import Store, compute_stats, read_audit_records
 
 _HTML_TEMPLATE = r"""<!DOCTYPE html>
@@ -243,10 +249,11 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   <section id="tab-ssh" class="section">
     <div class="card">
-      <h2>SSH 远端部署与反向隧道（隧道反串）</h2>
+      <h2>SSH 远端 · 极简反传模式（零引擎部署）</h2>
       <div class="hint" style="margin-top:0;margin-bottom:10px">
-        通过 <code>ssh -N -R 127.0.0.1:&lt;远端端口&gt;:127.0.0.1:&lt;本机端口&gt;</code> 建立仅绑定回环地址的加密隧道（带随机 Token 校验），
-        将远端 SSH 服务器上的灰区审批请求实时反传回本机 <b>Agy Guard</b> 一键放行/拒绝；高危命令仍在远端本地直接硬拦截。
+        远端服务器<b>不安装</b>任何策略代码或规则文件，只放 1 个极简 <code>curl</code> 转发脚本（<code>hooks.json</code>）。
+        每次远端工具调用都经 SSH 加密反向隧道（<code>127.0.0.1</code> + 192 位随机 Token）直接传回这台 Mac：
+        <b>全部规则判定、黑白名单、暂停开关、审计日志、一键批准/拒绝 100% 在你 Mac 上完成</b>。
       </div>
       <div class="grid-2">
         <div>
@@ -262,24 +269,17 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           <input type="text" id="ssh-remote-port" value="17921" />
         </div>
         <div>
-          <label>远端审批模式</label>
-          <select id="ssh-mode">
-            <option value="auto_approve">auto_approve（推荐：保留沙盒 + 灰区反传本机）</option>
-            <option value="strict-hook">strict-hook（兼容 always-proceed）</option>
+          <label>隧道断开/Mac 休眠时的回退策略</label>
+          <select id="ssh-fail-mode">
+            <option value="ask">ask（默认：退回远端人工确认）</option>
+            <option value="deny">deny（严格：断线一律拦截）</option>
           </select>
         </div>
       </div>
       <div class="inline">
-        <button class="primary" id="ssh-deploy-tunnel-btn">一键部署并开启反向隧道</button>
-        <button id="ssh-tunnel-only-btn">仅开启反向隧道</button>
-        <button id="ssh-deploy-only-btn">仅部署/更新远端</button>
+        <button class="primary" id="ssh-thin-start-btn" style="padding:10px 18px">一键开启极简反传（推荐）</button>
         <button id="ssh-refresh-hosts-btn">刷新 SSH 列表</button>
-      </div>
-      <div class="inline">
-        <button data-ssh-ctrl="status">远端自检</button>
-        <button data-ssh-ctrl="pause">远端暂停</button>
-        <button data-ssh-ctrl="resume">远端恢复</button>
-        <button class="danger" data-ssh-ctrl="uninstall">卸载远端 Hook</button>
+        <button class="danger" id="ssh-thin-uninstall-btn">卸载远端转发</button>
       </div>
       <div id="ssh-output" class="result-box" style="display:none"></div>
     </div>
@@ -659,45 +659,29 @@ function getSshParams() {
   return {
     host: document.getElementById("ssh-host").value.trim(),
     remote_port: parseInt(document.getElementById("ssh-remote-port").value.trim() || "17921", 10),
-    mode: document.getElementById("ssh-mode").value,
+    fail_mode: document.getElementById("ssh-fail-mode").value,
   };
 }
 
-document.getElementById("ssh-deploy-tunnel-btn").addEventListener("click", async () => {
+document.getElementById("ssh-thin-start-btn").addEventListener("click", async () => {
   const p = getSshParams();
   if (!p.host) return toast("请先填写或选择 SSH 主机");
-  showSshOut("正在通过 SSH 部署并建立反向隧道...", false);
-  const r = await apiPost("/api/ssh/tunnel/start", { ...p, auto_deploy: true });
+  showSshOut("正在向远端写入极简转发脚本并建立反向隧道...", false);
+  const r = await apiPost("/api/ssh/tunnel/start", { ...p, thin: true });
   showSshOut(r, !r.ok);
-  toast(r.ok ? "已部署并开启反向隧道！" : ("失败: " + (r.error || "")));
+  toast(r.ok ? "极简反传隧道已开启！" : ("失败: " + (r.error || "")));
   pollSsh();
-});
-document.getElementById("ssh-tunnel-only-btn").addEventListener("click", async () => {
-  const p = getSshParams();
-  if (!p.host) return toast("请先填写或选择 SSH 主机");
-  const r = await apiPost("/api/ssh/tunnel/start", { ...p, auto_deploy: false });
-  showSshOut(r, !r.ok);
-  toast(r.ok ? "反向隧道已开启" : ("失败: " + (r.error || "")));
-  pollSsh();
-});
-document.getElementById("ssh-deploy-only-btn").addEventListener("click", async () => {
-  const p = getSshParams();
-  if (!p.host) return toast("请先填写或选择 SSH 主机");
-  const r = await apiPost("/api/ssh/deploy", p);
-  showSshOut(r, !r.ok);
-  toast(r.ok ? "远端部署完成" : ("失败: " + (r.error || "")));
 });
 
-document.querySelectorAll("[data-ssh-ctrl]").forEach(btn => {
-  btn.addEventListener("click", async () => {
-    const p = getSshParams();
-    if (!p.host) return toast("请先填写或选择 SSH 主机");
-    const action = btn.dataset.sshCtrl;
-    if (action === "uninstall" && !confirm(`确定卸载远端 ${p.host} 上的 agy-guard Hook 吗？`)) return;
-    const r = await apiPost("/api/ssh/control", { host: p.host, action });
-    showSshOut(r, !r.ok);
-    toast(r.ok ? `远端 ${action} 成功` : ("失败: " + (r.error || "")));
-  });
+document.getElementById("ssh-thin-uninstall-btn").addEventListener("click", async () => {
+  const p = getSshParams();
+  if (!p.host) return toast("请先填写或选择 SSH 主机");
+  if (!confirm(`确定断开隧道并移除 ${p.host} 上的极简转发脚本吗？（会备份 hooks.json）`)) return;
+  await apiPost("/api/ssh/tunnel/stop", { host: p.host });
+  const r = await apiPost("/api/ssh/control", { host: p.host, action: "uninstall-thin" });
+  showSshOut(r, !r.ok);
+  toast(r.ok ? "已卸载远端极简转发" : ("失败: " + (r.error || "")));
+  pollSsh();
 });
 
 function renderPendingItems(items) {
@@ -866,13 +850,13 @@ def make_handler(csrf_token: str, allowed_hosts: set[str], shutdown_cb=None, tun
             path = urllib.parse.urlsplit(self.path).path
 
             # Authenticated SSH reverse-tunnel endpoints (use per-tunnel CSPRNG X-Tunnel-Token)
-            if path in ("/tunnel/request_approval", "/tunnel/event"):
+            if path in ("/tunnel/evaluate", "/tunnel/request_approval", "/tunnel/event"):
                 tok = self.headers.get("X-Tunnel-Token") or ""
                 matched_host = mgr.verify_token(tok)
                 if not matched_host:
                     return self._send_json({"error": "invalid tunnel token"}, 403)
                 length = int(self.headers.get("Content-Length") or "0")
-                if length > 200_000:
+                if length > 400_000:
                     return self._send_json({"error": "payload too large"}, 413)
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 try:
@@ -881,6 +865,83 @@ def make_handler(csrf_token: str, allowed_hosts: set[str], shutdown_cb=None, tun
                         raise ValueError("JSON object expected")
                 except Exception as e:
                     return self._send_json({"error": f"invalid JSON: {e}"}, 400)
+
+                if path == "/tunnel/evaluate":
+                    import time as _time
+                    from datetime import datetime as _dt, timezone as _tz
+                    t0 = _time.time()
+                    remote_os = (self.headers.get("X-Remote-OS") or "Linux").strip()
+                    ws_roots = [w for w in (body.get("workspacePaths") or []) if isinstance(w, str)]
+                    tool_call = body.get("toolCall") or {}
+                    tool = tool_call.get("name") or ""
+                    args = tool_call.get("args") or {}
+                    conv = str(body.get("conversationId") or f"ssh-{matched_host}")
+
+                    cfg, version, _ = load_policy(ws_roots, target_os=remote_os)
+                    approval_mode = cfg.get("approval_mode", "auto_approve")
+                    audit_dir = os.environ.get("AGY_GUARD_AUDIT_DIR") or cfg.get("audit", {}).get("dir", AUDIT_DIR_DEFAULT)
+                    state_dir = os.environ.get("AGY_GUARD_STATE_DIR") or cfg.get("cache", {}).get("dir", os.path.dirname(audit_dir))
+                    st = Store(state_dir, audit_dir, float(cfg.get("cache", {}).get("ttl_hours", 24)), version)
+
+                    # Evaluate strictly using Mac's single-source-of-truth rules & pause state!
+                    prev_no_tunnel = os.environ.get("AGY_GUARD_NO_TUNNEL")
+                    os.environ["AGY_GUARD_NO_TUNNEL"] = "1"
+                    try:
+                        d, details = decide(body, cfg, version, store=st, use_classifier=False)
+                    finally:
+                        if prev_no_tunnel is None:
+                            os.environ.pop("AGY_GUARD_NO_TUNNEL", None)
+                        else:
+                            os.environ["AGY_GUARD_NO_TUNNEL"] = prev_no_tunnel
+
+                    # Grey-zone / ask / bypass_sandbox -> wait for user click right in Mac app!
+                    if d.decision == "ask":
+                        tres = mgr.create_and_wait(
+                            matched_host,
+                            {
+                                "tool": tool,
+                                "args": args,
+                                "cwd": details.get("cwd") or body.get("cwd") or "",
+                                "workspace": ws_roots,
+                                "reason": d.reason,
+                                "layer": d.layer,
+                                "bypass_sandbox": details.get("bypass_sandbox", False),
+                                "conversation_id": conv,
+                            },
+                            timeout_s=45.0,
+                        )
+                        tdec = tres.get("decision")
+                        if tdec == "allow":
+                            from .policy import Decision as _Decision
+                            d = _Decision("allow", "remote_approval", f"approved on Mac: {d.reason}", d.category, d.intent)
+                        elif tdec == "deny":
+                            from .policy import Decision as _Decision
+                            d = _Decision("deny", "remote_approval", f"denied on Mac: {tres.get('reason') or d.reason}", "remote-deny", d.intent)
+
+                    mapped = _map_output_decision(d, approval_mode)
+                    rec = {
+                        "ts": _dt.now(_tz.utc).isoformat(timespec="milliseconds"),
+                        "conversation_id": conv,
+                        "remote_host": matched_host,
+                        "remote_os": remote_os,
+                        "tool": tool,
+                        "args": {k: (v[:500] + "..." if isinstance(v, str) and len(v) > 500 else v) for k, v in args.items()} if isinstance(args, dict) else args,
+                        "workspace": ws_roots,
+                        "layer": d.layer,
+                        "decision": mapped,
+                        "reason": d.reason,
+                        "bypass_sandbox": details.get("bypass_sandbox", False),
+                        "latency_ms": int((_time.time() - t0) * 1000),
+                    }
+                    try:
+                        st.audit(conv, rec)
+                    except Exception:
+                        pass
+
+                    out = {"decision": mapped}
+                    if mapped not in ("allow", "auto_approve"):
+                        out["reason"] = f"[agy-guard/{d.layer}] {d.reason}"
+                    return self._send_json(out)
 
                 if path == "/tunnel/event":
                     try:
@@ -1021,6 +1082,8 @@ def make_handler(csrf_token: str, allowed_hosts: set[str], shutdown_cb=None, tun
                         remote_port=int(body.get("remote_port") or 17921),
                         auto_deploy=bool(body.get("auto_deploy")),
                         mode=str(body.get("mode") or "auto_approve"),
+                        thin=bool(body.get("thin", True)),
+                        fail_mode=str(body.get("fail_mode") or "ask"),
                     )
                     return self._send_json(res)
                 except Exception as e:
@@ -1035,7 +1098,12 @@ def make_handler(csrf_token: str, allowed_hosts: set[str], shutdown_cb=None, tun
 
             if path == "/api/ssh/control":
                 try:
-                    res = control_remote(str(body.get("host") or ""), str(body.get("action") or ""))
+                    action = str(body.get("action") or "")
+                    host = str(body.get("host") or "")
+                    if action == "uninstall-thin":
+                        res = uninstall_thin_forwarder(host)
+                    else:
+                        res = control_remote(host, action)
                     return self._send_json(res)
                 except Exception as e:
                     return self._send_json({"ok": False, "error": str(e)}, 400)

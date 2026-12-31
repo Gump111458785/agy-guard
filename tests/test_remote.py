@@ -209,6 +209,104 @@ class RemoteTunnelTest(unittest.TestCase):
         self.assertEqual(st_ok, 200)
         self.assertEqual(json.loads(raw)["tunnels"][0]["host"], "gpu-box")
 
+    def test_thin_forwarder_script_syntax_and_offline_fail_safe(self):
+        import subprocess
+        scpt = remote.generate_thin_forwarder_script()
+        self.assertNotIn("agy_guard", scpt.lower().replace("agy-guard", "").replace("agy_guard_hdr", ""))
+        sp = os.path.join(self.tmp, "fwd.sh")
+        with open(sp, "w", encoding="utf-8") as fh:
+            fh.write(scpt)
+        os.chmod(sp, 0o700)
+        # Valid POSIX sh syntax
+        chk = subprocess.run(["sh", "-n", sp], capture_output=True, text=True)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+        # Offline (no env file) -> exit 0 with valid JSON ask
+        env = dict(os.environ)
+        env["HOME"] = self.tmp
+        run = subprocess.run([sp], input='{"toolCall":{"name":"run_command","args":{"CommandLine":"ls"}}}', text=True, capture_output=True, env=env)
+        self.assertEqual(run.returncode, 0)
+        obj = json.loads(run.stdout.strip())
+        self.assertEqual(obj["decision"], "ask")
+
+    def test_tunnel_evaluate_full_flow_and_linux_os(self):
+        from agy_guard import config_loader, store as st_mod
+
+        # Linux target_os must skip macos.toml
+        cfg_lnx, _, srcs_lnx = config_loader.load_policy([self.ws], target_os="Linux")
+        self.assertFalse(any("macos.toml" in s for s in srcs_lnx))
+        cfg_mac, _, srcs_mac = config_loader.load_policy([self.ws], target_os="Darwin")
+        self.assertTrue(any("macos.toml" in s for s in srcs_mac))
+
+        mgr = remote.TunnelManager(lambda: 12345)
+        mgr.register_test_token("linux-gpu", "tok-eval-999")
+        handler_cls = web_ui.make_handler("csrf-1", {"127.0.0.1:17891"}, tunnel_mgr=mgr)
+
+        def call(path: str, headers: dict[str, str], body: dict):
+            raw_body = json.dumps(body).encode("utf-8")
+            hdrs = {
+                "Host": "127.0.0.1:17921",
+                "Content-Type": "application/json",
+                "Content-Length": str(len(raw_body)),
+            }
+            hdrs.update(headers)
+            req_lines = [f"POST {path} HTTP/1.1"] + [f"{k}: {v}" for k, v in hdrs.items()]
+            raw_req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8") + raw_body
+
+            class _FakeConn:
+                def __init__(self, data: bytes):
+                    self._r = io.BytesIO(data)
+                    self._w = io.BytesIO()
+
+                def makefile(self, mode, *a, **kw):
+                    return self._r if "r" in mode else self._w
+
+                def sendall(self, data: bytes):
+                    self._w.write(data)
+
+            conn = _FakeConn(raw_req)
+            handler_cls(conn, ("127.0.0.1", 55555), None)
+            head, _, resp_body = conn._w.getvalue().decode("utf-8", "replace").partition("\r\n\r\n")
+            return int(head.splitlines()[0].split()[1]), json.loads(resp_body)
+
+        hdr = {"X-Tunnel-Token": "tok-eval-999", "X-Remote-OS": "Linux"}
+
+        # 1. Missing token -> 403
+        st_bad, _ = call("/tunnel/evaluate", {"X-Remote-OS": "Linux"}, {"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}})
+        self.assertEqual(st_bad, 403)
+
+        # 2. Safe command -> instant auto_approve (never queued)
+        st_ok, obj_ok = call("/tunnel/evaluate", hdr, {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status", "Cwd": self.ws}}, "workspacePaths": [self.ws], "conversationId": "lnx1"})
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(obj_ok["decision"], "auto_approve")
+        self.assertEqual(mgr.list_pending(), [])
+
+        # 3. Hard-deny command -> instant deny (never queued!)
+        st_dn, obj_dn = call("/tunnel/evaluate", hdr, {"toolCall": {"name": "run_command", "args": {"CommandLine": "sudo rm -rf /", "Cwd": self.ws}}, "workspacePaths": [self.ws], "conversationId": "lnx1"})
+        self.assertEqual(st_dn, 200)
+        self.assertEqual(obj_dn["decision"], "deny")
+        self.assertEqual(mgr.list_pending(), [])
+
+        # 4. Grey-zone command -> waits for Mac click -> allow -> auto_approve
+        res_holder = {}
+        t = threading.Thread(
+            target=lambda: res_holder.update({
+                "out": call("/tunnel/evaluate", hdr, {"toolCall": {"name": "run_command", "args": {"CommandLine": "pip install torch", "Cwd": self.ws}}, "workspacePaths": [self.ws], "conversationId": "lnx1"})
+            })
+        )
+        t.start()
+        time.sleep(0.15)
+        pend = mgr.list_pending()
+        self.assertEqual(len(pend), 1)
+        self.assertEqual(pend[0]["host"], "linux-gpu")
+        self.assertTrue(mgr.resolve(pend[0]["id"], "allow", "ok"))
+        t.join(timeout=3)
+        self.assertEqual(res_holder["out"][0], 200)
+        self.assertEqual(res_holder["out"][1]["decision"], "auto_approve")
+
+        # Audit log recorded with remote_host tag
+        recs = st_mod.read_audit_records(self.audit_dir)
+        self.assertTrue(any(r.get("remote_host") == "linux-gpu" and r.get("layer") == "remote_approval" for r in recs))
+
 
 if __name__ == "__main__":
     unittest.main()

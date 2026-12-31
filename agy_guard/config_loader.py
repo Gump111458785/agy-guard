@@ -314,7 +314,7 @@ def _default_guard_settings() -> dict[str, Any]:
     }
 
 
-def load_policy(ws_roots: list[str]) -> tuple[dict[str, Any], str, list[str]]:
+def load_policy(ws_roots: list[str], target_os: str | None = None) -> tuple[dict[str, Any], str, list[str]]:
     sources: list[str] = [DEFAULT_POLICY]
     cfg = load_toml_file(DEFAULT_POLICY)
 
@@ -326,8 +326,10 @@ def load_policy(ws_roots: list[str]) -> tuple[dict[str, Any], str, list[str]]:
     # in auto_approve mode, grey-zone calls fall back to native `ask` prompt instead of blocking!
     cfg.setdefault("classifier", {})["on_error"] = "ask"
 
-    # Load macOS hardening overlay on macOS (or when forced for testing)
-    if sys.platform == "darwin" or os.environ.get("AGY_GUARD_FORCE_MACOS") == "1":
+    # Load macOS hardening overlay only when target OS is macOS (or forced for testing)
+    effective_os = (target_os or sys.platform).lower()
+    is_macos_target = effective_os in ("darwin", "macos")
+    if is_macos_target or (target_os is None and os.environ.get("AGY_GUARD_FORCE_MACOS") == "1"):
         if os.path.exists(MACOS_POLICY):
             cfg = merge_policy(cfg, load_toml_file(MACOS_POLICY))
             sources.append(MACOS_POLICY)

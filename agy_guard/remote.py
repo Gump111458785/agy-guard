@@ -33,7 +33,184 @@ LOCAL_TUNNELS_STATE = os.path.join(USER_CONFIG_DIR, "state", "ssh_tunnels.json")
 REMOTE_RUNTIME_DIR = "~/.gemini/config/agy-guard/runtime"
 REMOTE_STATE_DIR = "~/.gemini/config/agy-guard/state"
 REMOTE_TUNNEL_JSON = "~/.gemini/config/agy-guard/state/tunnel.json"
+REMOTE_FORWARDER_SH = "~/.gemini/config/agy-guard-forward.sh"
+REMOTE_FORWARDER_ENV = "~/.gemini/config/agy-guard-tunnel.env"
 REMOTE_HOOKS_JSON = "~/.gemini/config/hooks.json"
+
+
+def generate_thin_forwarder_script() -> str:
+    """Zero-Python POSIX sh forwarder that sends PreToolUse stdin over SSH reverse tunnel to Mac.
+
+    Reads port/token from ~/.gemini/config/agy-guard-tunnel.env (0600) so the secret never
+    appears in hooks.json or process argv (`ps`). Fails safely (exit 0 + valid JSON).
+    """
+    return """#!/bin/sh
+# Agy Guard Thin Forwarder (极简反传模式 — zero engine on remote)
+ENV_FILE="$HOME/.gemini/config/agy-guard-tunnel.env"
+if [ ! -f "$ENV_FILE" ]; then
+  printf '%s\\n' '{"decision":"ask","reason":"[agy-guard/tunnel-offline] Mac tunnel not active"}'
+  exit 0
+fi
+
+# Read key=value safely without executing arbitrary shell code
+PORT=$(sed -n 's/^PORT=//p' "$ENV_FILE" | head -n 1)
+TOKEN=$(sed -n 's/^TOKEN=//p' "$ENV_FILE" | head -n 1)
+FAIL_MODE=$(sed -n 's/^FAIL_MODE=//p' "$ENV_FILE" | head -n 1)
+case "$FAIL_MODE" in
+  deny|ask) ;;
+  *) FAIL_MODE="ask" ;;
+esac
+
+if [ -z "$PORT" ] || [ -z "$TOKEN" ]; then
+  printf '{"decision":"%s","reason":"[agy-guard/tunnel-offline] incomplete tunnel config"}\\n' "$FAIL_MODE"
+  exit 0
+fi
+
+if ! command -v curl >/dev/null 2>&1; then
+  printf '{"decision":"%s","reason":"[agy-guard/tunnel-offline] curl not found on remote"}\\n' "$FAIL_MODE"
+  exit 0
+fi
+
+OS_NAME=$(uname -s 2>/dev/null || printf 'Linux')
+CFG_TMP=$(mktemp "${TMPDIR:-/tmp}/agy_guard_hdr.XXXXXX")
+trap 'rm -f "$CFG_TMP"' EXIT
+chmod 600 "$CFG_TMP"
+printf 'header = "X-Tunnel-Token: %s"\\nheader = "X-Remote-OS: %s"\\nheader = "Content-Type: application/json"\\n' "$TOKEN" "$OS_NAME" > "$CFG_TMP"
+
+# Stream stdin payload directly (no ARG_MAX limit) and keep token out of process argv
+RESP=$(curl -sS --max-time 52 -K "$CFG_TMP" --data-binary @- "http://127.0.0.1:${PORT}/tunnel/evaluate" 2>/dev/null)
+RC=$?
+
+if [ "$RC" -ne 0 ] || [ -z "$RESP" ]; then
+  printf '{"decision":"%s","reason":"[agy-guard/tunnel-offline] Mac Agy Guard unreachable"}\\n' "$FAIL_MODE"
+  exit 0
+fi
+
+case "$RESP" in
+  \\{*"decision"*) printf '%s\\n' "$RESP" ;;
+  *) printf '{"decision":"%s","reason":"[agy-guard/tunnel-offline] invalid response from Mac"}\\n' "$FAIL_MODE" ;;
+esac
+exit 0
+"""
+
+
+def install_thin_forwarder(host: str, remote_port: int, token: str, fail_mode: str = "ask") -> dict[str, Any]:
+    """Install ONLY the tiny curl forwarder script + hooks.json entry (no Python engine copied)."""
+    safe_host = validate_ssh_host(host)
+    rport = validate_port(remote_port)
+    fm = fail_mode if fail_mode in ("ask", "deny") else "ask"
+    script_text = generate_thin_forwarder_script()
+
+    bundle = {
+        "script": script_text,
+        "port": rport,
+        "token": token,
+        "fail_mode": fm,
+    }
+    remote_py = r"""
+import json, os, shutil, sys
+from datetime import datetime
+
+data = json.load(sys.stdin)
+cfg_dir = os.path.expanduser("~/.gemini/config")
+os.makedirs(cfg_dir, mode=0o700, exist_ok=True)
+
+fwd = os.path.join(cfg_dir, "agy-guard-forward.sh")
+with open(fwd, "w", encoding="utf-8") as fh:
+    fh.write(data["script"])
+os.chmod(fwd, 0o700)
+
+envf = os.path.join(cfg_dir, "agy-guard-tunnel.env")
+with open(envf, "w", encoding="utf-8") as fh:
+    fh.write(f"PORT={int(data['port'])}\nTOKEN={data['token']}\nFAIL_MODE={data['fail_mode']}\n")
+os.chmod(envf, 0o600)
+
+hooks_path = os.path.join(cfg_dir, "hooks.json")
+existing = {}
+if os.path.exists(hooks_path):
+    with open(hooks_path, "r", encoding="utf-8") as fh:
+        existing = json.load(fh)
+    bak = hooks_path + ".bak-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+    shutil.copy2(hooks_path, bak)
+
+existing["agy-guard"] = {
+    "enabled": True,
+    "PreToolUse": [{
+        "matcher": "*",
+        "hooks": [{
+            "type": "command",
+            "command": f'"{fwd}"',
+            "timeout": 60
+        }]
+    }]
+}
+tmp = hooks_path + ".tmp." + str(os.getpid())
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(existing, fh, indent=2, ensure_ascii=False)
+    fh.write("\n")
+os.replace(tmp, hooks_path)
+
+print(json.dumps({"ok": True, "mode": "thin", "forwarder": fwd, "hooks": hooks_path}))
+"""
+    res = _run_ssh_cmd(
+        safe_host,
+        f"python3 -c {shlex.quote(remote_py)}",
+        stdin_bytes=json.dumps(bundle).encode("utf-8"),
+        timeout=25,
+    )
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", "replace").strip() or res.stdout.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"安装极简反传脚本失败 ({res.returncode}): {err[:400]}")
+    out = res.stdout.decode("utf-8", "replace").strip().splitlines()[-1]
+    info = json.loads(out)
+    info["host"] = safe_host
+    info["remote_port"] = rport
+    return info
+
+
+def remove_thin_forwarder_token(host: str) -> None:
+    safe_host = validate_ssh_host(host)
+    _run_ssh_cmd(safe_host, "rm -f ~/.gemini/config/agy-guard-tunnel.env ~/.gemini/config/agy-guard/state/tunnel.json", timeout=10)
+
+
+def uninstall_thin_forwarder(host: str) -> dict[str, Any]:
+    safe_host = validate_ssh_host(host)
+    remote_py = r"""
+import json, os, shutil
+from datetime import datetime
+
+cfg_dir = os.path.expanduser("~/.gemini/config")
+for fn in ("agy-guard-forward.sh", "agy-guard-tunnel.env"):
+    p = os.path.join(cfg_dir, fn)
+    if os.path.exists(p):
+        os.remove(p)
+
+hooks_path = os.path.join(cfg_dir, "hooks.json")
+removed = False
+if os.path.exists(hooks_path):
+    with open(hooks_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if "agy-guard" in data:
+        bak = hooks_path + ".bak-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+        shutil.copy2(hooks_path, bak)
+        del data["agy-guard"]
+        tmp = hooks_path + ".tmp." + str(os.getpid())
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        os.replace(tmp, hooks_path)
+        removed = True
+
+print(json.dumps({"ok": True, "removed": removed}))
+"""
+    res = _run_ssh_cmd(safe_host, f"python3 -c {shlex.quote(remote_py)}", timeout=20)
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"卸载远端转发失败: {err[:300]}")
+    out = res.stdout.decode("utf-8", "replace").strip().splitlines()[-1]
+    info = json.loads(out)
+    info["host"] = safe_host
+    return info
 
 
 def validate_ssh_host(host: str) -> str:
@@ -388,7 +565,15 @@ class TunnelManager:
                 "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             }
 
-    def start_tunnel(self, host: str, remote_port: int = 17921, auto_deploy: bool = False, mode: str = "auto_approve") -> dict[str, Any]:
+    def start_tunnel(
+        self,
+        host: str,
+        remote_port: int = 17921,
+        auto_deploy: bool = False,
+        mode: str = "auto_approve",
+        thin: bool = True,
+        fail_mode: str = "ask",
+    ) -> dict[str, Any]:
         safe_host = validate_ssh_host(host)
         rport = validate_port(remote_port)
         lport = int(self._local_port_getter())
@@ -401,7 +586,9 @@ class TunnelManager:
         token = secrets.token_urlsafe(24)
 
         deploy_info = None
-        if auto_deploy:
+        if thin:
+            deploy_info = install_thin_forwarder(safe_host, remote_port=rport, token=token, fail_mode=fail_mode)
+        elif auto_deploy:
             deploy_info = deploy_remote(safe_host, mode=mode, remote_port=rport, tunnel_token=token, enable_tunnel=True)
         else:
             write_remote_tunnel_config(safe_host, rport, token, enabled=True)
@@ -419,7 +606,7 @@ class TunnelManager:
         if proc.poll() is not None:
             err = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", "replace").strip()
             try:
-                write_remote_tunnel_config(safe_host, rport, "", enabled=False)
+                remove_thin_forwarder_token(safe_host)
             except Exception:
                 pass
             raise RuntimeError(f"反向隧道建立失败: {err[:400] or 'ssh exited immediately'}")
@@ -430,6 +617,8 @@ class TunnelManager:
                 "remote_port": rport,
                 "local_port": lport,
                 "token": token,
+                "thin": thin,
+                "fail_mode": fail_mode,
                 "proc": proc,
                 "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             }
@@ -438,6 +627,8 @@ class TunnelManager:
             "host": safe_host,
             "remote_port": rport,
             "local_port": lport,
+            "thin": thin,
+            "fail_mode": fail_mode,
             "pid": proc.pid,
             "deployed": deploy_info,
         }
@@ -456,7 +647,7 @@ class TunnelManager:
                     proc.kill()
         if cleanup_remote:
             try:
-                write_remote_tunnel_config(safe_host, 17921, "", enabled=False)
+                remove_thin_forwarder_token(safe_host)
             except Exception:
                 pass
         return {"ok": True, "host": safe_host, "stopped": rec is not None}
@@ -481,6 +672,7 @@ class TunnelManager:
                     "host": host,
                     "remote_port": rec["remote_port"],
                     "local_port": rec["local_port"],
+                    "thin": bool(rec.get("thin", True)),
                     "pid": proc.pid if proc else None,
                     "started_at": rec["started_at"],
                     "alive": True,
