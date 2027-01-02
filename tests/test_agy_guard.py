@@ -121,9 +121,81 @@ class AgyGuardTest(unittest.TestCase):
         cred = f"python3 - <<'PY'\nprint(open('{HOME}/.ssh/id_rsa').read())\nPY"
         self.assertEqual(guard_engine.run(self.cmd_payload(cred))["decision"], "deny")
 
+        # ML heredoc writing a JSON file under /home/... must auto_approve in relaxed mode
+        ml_write = "python3 -Bu - <<'PY'\nimport json\nwith open('/home/fgy/workspaces/out.json', 'w') as f:\n    json.dump({'ok': True}, f)\nPY"
+        self.assertEqual(guard_engine.run(self.cmd_payload(ml_write))["decision"], "auto_approve")
+
         # Strict mode keeps blocking all inline heredoc interpreters
         config_loader.save_user_rules({"access_profile": "strict"}, self.rules_file)
         self.assertEqual(guard_engine.run(self.cmd_payload(benign))["decision"], "deny")
+
+    def test_relaxed_allows_scoped_pythonpath_only(self):
+        # Typical ML command: single-command PYTHONPATH=code before python
+        ok_cmd = "PYTHONPATH=code python3 -Bu code/train.py"
+        self.assertEqual(guard_engine.run(self.cmd_payload(ok_cmd))["decision"], "auto_approve")
+
+        # Must STILL deny export PYTHONPATH, /tmp hijack, parent traversal, non-python commands, LD_PRELOAD
+        for bad in (
+            "export PYTHONPATH=code",
+            "PYTHONPATH=/tmp/evil python3 -Bu code/train.py",
+            "PYTHONPATH=../evil python3 -Bu code/train.py",
+            "PYTHONPATH=code agy-guard uninstall",
+            "LD_PRELOAD=/tmp/x.so python3 -Bu code/train.py",
+        ):
+            self.assertEqual(guard_engine.run(self.cmd_payload(bad))["decision"], "deny", f"Expected deny for: {bad}")
+
+        # Strict mode keeps blocking PYTHONPATH=...
+        config_loader.save_user_rules({"access_profile": "strict"}, self.rules_file)
+        self.assertEqual(guard_engine.run(self.cmd_payload(ok_cmd))["decision"], "deny")
+
+    def test_relaxed_for_loop_literal_expansion_and_ssh_env_boundary(self):
+        # 1. Exact GPU venv loop pattern: all literal python paths
+        loop_ok = (
+            'for py in /home/fgy/workspaces/probes/bet_a/.venv/bin/python '
+            '/home/fgy/workspaces/probes/aprime/.venv/bin/python; do '
+            'echo -n "$py: "; $py -c "import langdetect, vllm; print(\'OK\')" 2>&1 | tail -n 1; done'
+        )
+        out = guard_engine.run(self.cmd_payload(loop_ok))
+        self.assertNotEqual(out["decision"], "deny", f"Should not hard-deny safe literal for-loop: {out}")
+
+        # 2. If ANY element is dangerous or dynamic, MUST still deny
+        self.assertEqual(guard_engine.run(self.cmd_payload("for py in /usr/bin/python3 sudo; do $py -c 'print(1)'; done"))["decision"], "deny")
+        self.assertEqual(guard_engine.run(self.cmd_payload("for py in $UNKNOWN; do $py; done"))["decision"], "deny")
+        self.assertEqual(guard_engine.run(self.cmd_payload("for py in /usr/bin/python3; do $py -c 'print(1)'; done; $py"))["decision"], "deny")
+
+        # 3. Strict mode keeps blocking $py command name
+        config_loader.save_user_rules({"access_profile": "strict"}, self.rules_file)
+        self.assertEqual(guard_engine.run(self.cmd_payload(loop_ok))["decision"], "deny")
+        config_loader.save_user_rules({"access_profile": "relaxed"}, self.rules_file)
+
+        # 4. .ssh boundary: v4run.ssh_env() must NOT falsely match .ssh directory
+        py_ssh_attr = (
+            "/home/fgy/workspaces/probes/aprime/.venv-mirror/bin/python -c '"
+            "import subprocess; "
+            'out = subprocess.check_output(["nvidia-smi"], env=v4run.ssh_env(), text=True); '
+            "print(out)'"
+        )
+        out_attr = guard_engine.run(self.cmd_payload(py_ssh_attr))
+        self.assertNotEqual(out_attr["decision"], "deny", f"v4run.ssh_env() must not match .ssh: {out_attr}")
+
+        # 5. Real ~/.ssh inside subprocess inline python MUST still be blocked
+        py_real_ssh = "python3 -c 'import subprocess; subprocess.check_output([\"cat\", \"~/.ssh/id_rsa\"])'"
+        self.assertEqual(guard_engine.run(self.cmd_payload(py_real_ssh))["decision"], "deny")
+
+    def test_glob_under_gemini_brain_scratch_not_false_credential(self):
+        from agy_guard import paths as pmod
+        cfg, _, _ = config_loader.load_policy([], target_os="Linux")
+        brain_scratch = "/home/fgy/.gemini/antigravity/brain/95952070-5716-467c-a9cf-d758d41cf874/scratch"
+        with pmod.remote_target("/home/fgy"):
+            pp = pmod.PathPolicy(cfg, [])
+            # Ordinary relative globs / Python x[ tokens inside conversation scratch must NOT flag credentials
+            self.assertFalse(pp.glob_hits("x[", brain_scratch)[1])
+            self.assertFalse(pp.glob_hits("*.py", brain_scratch)[1])
+            # Real credential globs MUST STILL flag reaches=True
+            self.assertTrue(pp.glob_hits("~/.gemini/*", brain_scratch)[1])
+            self.assertTrue(pp.glob_hits("~/.gemini/antigravity*/oauth*", brain_scratch)[1])
+            self.assertTrue(pp.glob_hits("~/.a*/credentials", brain_scratch)[1])
+            self.assertTrue(pp.glob_hits("~/.ssh/*", brain_scratch)[1])
 
     # --- 2. BypassSandbox protection
     def test_bypass_sandbox_safe_cmd_asks_by_default(self):

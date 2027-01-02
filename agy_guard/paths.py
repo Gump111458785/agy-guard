@@ -353,13 +353,22 @@ class PathPolicy:
             self._macos_temp_roots = []
         self.protected = list(wsc.get("protected", []))
         self.sensitive = list(wsc.get("sensitive", []))
-        # literal prefixes of credential patterns, for "ancestor" checks
+        # literal prefixes of credential patterns, for "ancestor" checks;
+        # full segment targets for wildcard reach checks (prevents `~/.gemini/antigravity*/oauth*`
+        # from turning ALL of `~/.gemini/antigravity/brain/<id>/scratch` into a credential prefix!)
         self.cred_prefixes = []
+        self.cred_glob_targets: list[tuple[list[str], bool]] = []
         for p in paths.get("credential", []):
             p = expand(p)
             if p.startswith("**") or not (p.startswith("/") or (sys.platform == "win32" and re.match(r"^[a-zA-Z]:", p))):
                 continue
             self.cred_prefixes.append(strip_glob(p).rstrip("/\\"))
+            norm_p = fold(p.replace("\\", "/"))
+            is_dir_tree = norm_p.endswith("/**")
+            trimmed = norm_p[:-3] if is_dir_tree else norm_p
+            want = [x for x in trimmed.split("/") if x]
+            if want:
+                self.cred_glob_targets.append((want, is_dir_tree))
 
     # -- primitives
     def is_self_path(self, path: str) -> bool:
@@ -403,11 +412,19 @@ class PathPolicy:
         p = canonical_alias(os.path.normpath(p))
         segs = [x for x in fold(p).split("/") if x]
         reaches = False
-        for pref in self.cred_prefixes:
-            want = [x for x in fold(pref).split("/") if x]
-            if len(segs) >= len(want) and _segments_match(segs, want):
-                reaches = True
-                break
+        for want, is_dir_tree in self.cred_glob_targets:
+            if is_dir_tree:
+                if len(segs) >= len(want) and _segments_match(segs, want):
+                    reaches = True
+                    break
+            else:
+                if len(segs) == len(want) and _segments_match(segs, want):
+                    reaches = True
+                    break
+                # Also catch broad directory globs ending at a credential parent (e.g. ~/.gemini/*)
+                if len(segs) < len(want) and segs and any(ch in segs[-1] for ch in "*?[") and _segments_match(segs, want[:len(segs)]):
+                    reaches = True
+                    break
         if not reaches and segs and segs[-1].startswith(".") and _segments_match([segs[-1]], [".env"]):
             reaches = not is_local_target()
         found: list[str] = []

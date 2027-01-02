@@ -425,6 +425,10 @@ async function loadHosts() {
   if (hostsLoaded) return;
   const r = await get("/api/ssh/hosts");
   $("ssh-hosts").replaceChildren(...(r.hosts || []).map((x) => h("option", { value: x })));
+  const last = r.last || {};
+  if (last.host && !$("ssh-host").value.trim()) $("ssh-host").value = last.host;
+  if (last.remote_port) $("ssh-port").value = String(last.remote_port);
+  if (last.fail_mode === "ask" || last.fail_mode === "deny") $("ssh-fail").value = last.fail_mode;
   hostsLoaded = true;
 }
 function sshMessage(kind, title, text) { $("ssh-message").replaceChildren(h("div", { class: "message " + kind }, h("strong", {}, title), text ? h("p", {}, text) : null)); }

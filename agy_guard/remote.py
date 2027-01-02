@@ -41,6 +41,39 @@ def _active_tunnels_path() -> str:
     return os.path.join(os.path.expanduser(st), "active_tunnels.json")
 
 
+def _ssh_prefs_path() -> str:
+    st = os.environ.get("AGY_GUARD_STATE_DIR") or os.path.dirname(LOCAL_TUNNELS_STATE)
+    return os.path.join(os.path.expanduser(st), "ssh_prefs.json")
+
+
+def read_ssh_prefs() -> dict[str, Any]:
+    path = _ssh_prefs_path()
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            obj = json.load(fh)
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_ssh_prefs(host: str, remote_port: int = 17921, fail_mode: str = "ask") -> dict[str, Any]:
+    safe_host = validate_ssh_host(host)
+    rport = validate_port(remote_port)
+    fm = fail_mode if fail_mode in ("ask", "deny") else "ask"
+    data = {"host": safe_host, "remote_port": rport, "fail_mode": fm}
+    path = _ssh_prefs_path()
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+    return data
+
+
 def _read_active_tunnels() -> dict[str, dict[str, Any]]:
     path = _active_tunnels_path()
     if not os.path.isfile(path):

@@ -354,6 +354,14 @@ class RemoteTunnelTest(unittest.TestCase):
             self.assertTrue(remote._reap_pid_if_tunnel(99998, "cad-3-5090-fgy", 17921))
             self.assertEqual(m_kill.call_count, 2)
 
+    def test_ssh_prefs_roundtrip_and_validation(self):
+        self.assertEqual(remote.read_ssh_prefs(), {})
+        saved = remote.save_ssh_prefs("cad-3-5090-fgy", 17921, "ask")
+        self.assertEqual(saved["host"], "cad-3-5090-fgy")
+        self.assertEqual(remote.read_ssh_prefs(), {"host": "cad-3-5090-fgy", "remote_port": 17921, "fail_mode": "ask"})
+        with self.assertRaises(ValueError):
+            remote.save_ssh_prefs("bad;host", 17921, "ask")
+
 
 if __name__ == "__main__":
     unittest.main()

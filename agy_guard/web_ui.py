@@ -47,6 +47,8 @@ from .remote import (
     control_remote,
     deploy_remote,
     list_ssh_hosts,
+    read_ssh_prefs,
+    save_ssh_prefs,
     uninstall_thin_forwarder,
 )
 from .store import compute_stats, read_audit_records
@@ -241,7 +243,7 @@ def make_handler(csrf_token: str, allowed_hosts: set[str], shutdown_cb=None, tun
             if path == "/api/rules":
                 return self._send_json(load_user_rules())
             if path == "/api/ssh/hosts":
-                return self._send_json({"hosts": list_ssh_hosts()})
+                return self._send_json({"hosts": list_ssh_hosts(), "last": read_ssh_prefs()})
             if path == "/api/ssh/status":
                 return self._send_json({"tunnels": mgr.status()})
             if path == "/api/ssh/pending":
@@ -317,13 +319,20 @@ def make_handler(csrf_token: str, allowed_hosts: set[str], shutdown_cb=None, tun
 
         @staticmethod
         def _tunnel_start(body: dict[str, Any]) -> dict[str, Any]:
+            host = str(body.get("host") or "")
+            remote_port = int(body.get("remote_port") or 17921)
+            fail_mode = str(body.get("fail_mode") or "ask")
+            try:
+                save_ssh_prefs(host, remote_port, fail_mode)
+            except Exception:
+                pass
             return mgr.start_tunnel(
-                str(body.get("host") or ""),
-                remote_port=int(body.get("remote_port") or 17921),
+                host,
+                remote_port=remote_port,
                 auto_deploy=bool(body.get("auto_deploy")),
                 mode=str(body.get("mode") or "auto_approve"),
                 thin=bool(body.get("thin", True)),
-                fail_mode=str(body.get("fail_mode") or "ask"),
+                fail_mode=fail_mode,
             )
 
         @staticmethod

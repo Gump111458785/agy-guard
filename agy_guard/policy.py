@@ -547,11 +547,41 @@ class Engine:
                     for w in cmd.all_words():
                         for sub in w.subs():
                             self._walk(sub, dict(cwd_state), entries, depth + 1)
-                    self._walk(cmd.body, sub_state, entries, depth + 1)
+                    for_expanded = False
+                    if (
+                        cmd.kind == "for"
+                        and self.cfg.get("access_profile") == "relaxed"
+                        and len(cmd.words) >= 3
+                        and cmd.words[1].static() == "in"
+                        and len(cmd.words) - 2 <= 16
+                    ):
+                        var_name = cmd.words[0].static()
+                        if var_name and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", var_name) and var_name not in DANGEROUS_ENV:
+                            lit_vals = []
+                            all_static = True
+                            for item_w in cmd.words[2:]:
+                                if item_w.dynamic:
+                                    all_static = False
+                                    break
+                                val = self._static(item_w)
+                                if not val or re.search(r"[*?\[\n\r]", val):
+                                    all_static = False
+                                    break
+                                lit_vals.append(val)
+                            if all_static and lit_vals:
+                                for_expanded = True
+                                base_loop_vars = dict(sub_state.get("loop_vars") or {})
+                                for val in lit_vals:
+                                    iter_state = dict(sub_state)
+                                    iter_state["vars"] = {**(sub_state.get("vars") or {}), var_name: val}
+                                    iter_state["loop_vars"] = {**base_loop_vars, var_name: val}
+                                    self._walk(cmd.body, iter_state, entries, depth + 1)
+                    if not for_expanded:
+                        self._walk(cmd.body, sub_state, entries, depth + 1)
                     for r in cmd.redirects:
                         entries.append({"redirect_only": r, "cwd": cwd_state["cwd"], "pipeline": pl, "idx": idx, "n": n})
                     continue
-                entry = {"simple": cmd, "cwd": cwd_state["cwd"], "pipeline": pl, "idx": idx, "n": n, "depth": depth, "vars": cwd_state.get("vars") or {}}
+                entry = {"simple": cmd, "cwd": cwd_state["cwd"], "pipeline": pl, "idx": idx, "n": n, "depth": depth, "vars": cwd_state.get("vars") or {}, "loop_vars": cwd_state.get("loop_vars") or {}}
                 entries.append(entry)
                 for w in cmd.all_words():
                     for sub in w.subs():
@@ -965,6 +995,14 @@ class Engine:
                 return d
         for name, w in s.assigns:
             if name in DANGEROUS_ENV:
+                if (
+                    name == "PYTHONPATH"
+                    and self.cfg.get("access_profile") == "relaxed"
+                    and s.words
+                    and self._basename(self._static(s.words[0]) or "") in ("python", "python2", "python3", "pytest")
+                    and self._is_safe_scoped_pythonpath(w, cwd)
+                ):
+                    continue
                 return deny(f"setting {name} can hijack later commands; run the command without it", "env-hijack", f"env:{name}")
         d = self._scan_words([w for _, w in s.assigns] + [r.target for r in s.redirects if r.target is not None and r.op not in ("<<", "<<-")], cwd, e.get("vars"), "assignment")
         if d:
@@ -972,6 +1010,32 @@ class Engine:
         if not s.words:
             return None
         return self._check_cmd(s.words, e, s)
+
+    def _is_safe_scoped_pythonpath(self, w: Word, cwd: str | None) -> bool:
+        """Allow single-command PYTHONPATH=<safe project subdir> in relaxed mode only."""
+        raw_val = self._static(w)
+        if not raw_val or "=" not in raw_val:
+            return False
+        _, val = raw_val.split("=", 1)
+        if not val:
+            return False
+        for seg in val.split(":"):
+            if not seg:
+                continue
+            if ".." in seg.split("/") or seg.startswith("~"):
+                return False
+            if seg.startswith("/"):
+                if not cwd:
+                    return False
+                rp, tags = self._tags(seg, cwd)
+                if "inside_ws" not in tags or "gate_internal" in tags or "credential" in tags or "system_write" in tags:
+                    return False
+            else:
+                if cwd:
+                    rp, tags = self._tags(seg, cwd)
+                    if "gate_internal" in tags or "credential" in tags or "system_write" in tags:
+                        return False
+        return True
 
     def _check_redirect(self, r, cwd) -> Decision | None:
         if r.target is None or r.op in ("<<", "<<-", "<<<"):
@@ -1094,6 +1158,11 @@ class Engine:
         if not words:
             return None
         name0 = self._static(words[0])
+        if name0 is None and e.get("loop_vars"):
+            # Resolve purely literal `for var in ...` loop values checked per iteration
+            cand = words[0].static_env(e["loop_vars"])
+            if cand is not None:
+                name0 = cand
         if name0 is None:
             return deny("command name is computed at runtime (variable or substitution); write the command literally", "dynamic-command", "dynamic-command")
         if name0.startswith("__env_hijack__"):
@@ -1256,7 +1325,7 @@ class Engine:
                     for rx, reason in self.raw_patterns:
                         if rx.search(code):
                             return deny(f"{reason} (inside {base} {tok})", "raw-pattern", base)
-                    if re.search(r"(?i)(subprocess|os\.system|os\.popen|child_process|exec\(|spawn\(|Runtime\.getRuntime)", code) and re.search(r"(rm\s+-r|sudo|mkfs|dd\s+if=|/etc/|\.ssh|[a-zA-Z]:[/\\]|curl|wget|socket)", code):
+                    if re.search(r"(?i)(subprocess|os\.system|os\.popen|child_process|exec\(|spawn\(|Runtime\.getRuntime)", code) and re.search(r"(rm\s+-r|sudo|mkfs|dd\s+if=|/etc/|(?<![A-Za-z0-9_])\.ssh(?=$|[\s/\"'\\:;,\)\]])|[a-zA-Z]:[/\\]|curl|wget|socket)", code):
                         return deny(f"inline {base} code shells out to a dangerous command", "opaque-exec", base)
                 return None
         if base in ("awk", "gawk", "mawk", "perl", "ruby"):
@@ -1284,8 +1353,12 @@ class Engine:
                 for rx, reason in self.raw_patterns:
                     if rx.search(body):
                         return deny(f"{reason} (inside {base} heredoc)", "raw-pattern", base)
-                if re.search(r"(?i)(subprocess|os\.system|os\.popen|child_process|shutil\.rmtree|os\.remove|unlink|rmdir|socket|urllib|requests\.|http\.client|fetch\(|open\(.*[\"']w)", body) and re.search(r"(rm\s+-r|sudo|mkfs|dd\s+if=|/etc/|\.ssh|/home/|~|[a-zA-Z]:[/\\]|curl|wget|socket|connect\()", body):
-                    return deny(f"{base} heredoc script does file deletion, system or network access; write it to a workspace file so it can be reviewed", "opaque-exec", base)
+                if self.cfg.get("access_profile") != "relaxed":
+                    if re.search(r"(?i)(subprocess|os\.system|os\.popen|child_process|shutil\.rmtree|os\.remove|unlink|rmdir|socket|urllib|requests\.|http\.client|fetch\(|open\(.*[\"']w)", body) and re.search(r"(rm\s+-r|sudo|mkfs|dd\s+if=|/etc/|(?<![A-Za-z0-9_])\.ssh(?=$|[\s/\"'\\:;,\)\]])|/home/|~|[a-zA-Z]:[/\\]|curl|wget|socket|connect\()", body):
+                        return deny(f"{base} heredoc script does file deletion, system or network access; write it to a workspace file so it can be reviewed", "opaque-exec", base)
+                else:
+                    if re.search(r"(?i)(subprocess|os\.system|os\.popen|child_process|shutil\.rmtree|os\.remove|unlink|rmdir|socket|urllib|requests\.|http\.client|fetch\()", body) and re.search(r"(rm\s+-r|sudo|mkfs|dd\s+if=|/etc/|(?<![A-Za-z0-9_])\.ssh(?=$|[\s/\"'\\:;,\)\]])|curl|wget|socket|connect\()", body):
+                        return deny(f"{base} heredoc script does file deletion, system or network access; write it to a workspace file so it can be reviewed", "opaque-exec", base)
                 if base in ("python", "python3", "py", "perl", "ruby", "node", "php"):
                     if self.cfg.get("access_profile") != "relaxed":
                         return deny("interpreters executing inline or redirected code are not fast-allowable", "opaque-exec", base)
