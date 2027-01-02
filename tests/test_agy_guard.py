@@ -148,6 +148,33 @@ class AgyGuardTest(unittest.TestCase):
         config_loader.save_user_rules({"access_profile": "strict"}, self.rules_file)
         self.assertEqual(guard_engine.run(self.cmd_payload(ok_cmd))["decision"], "deny")
 
+    def test_relaxed_allows_tmux_wrapper_with_home_pythonpath(self):
+        from agy_guard import paths as pmod, policy as pol
+        cfg, _, _ = config_loader.load_policy([], target_os="Linux")
+        cfg["access_profile"] = "relaxed"
+        cmd = (
+            'tmux new-session -d -s bet-a-delivery-rules-v1c-audit64 '
+            '"CUDA_VISIBLE_DEVICES=0 VLLM_WORKER_MULTIPROC_METHOD=spawn PYTHONNOUSERSITE=1 '
+            'PYTHONPATH=/home/fgy/workspaces/probes/bet_a/code:/home/fgy/workspaces/probes/aprime/formal_runtime '
+            '/home/fgy/.local/bin/fgy-gpu /home/fgy/workspaces/probes/aprime/.venv-mirror/bin/python '
+            '-Bu /home/fgy/workspaces/probes/job_watchdog.py run --name test"'
+        )
+        with pmod.remote_target("/home/fgy"):
+            eng = pol.Engine(cfg, [])
+            d = eng.decide_command(cmd, "/home/fgy/.gemini/antigravity/brain/9595/scratch")
+            self.assertEqual(d.decision, "allow", f"Expected allow for GPU tmux wrapper, got {d}")
+
+            # Credential/system/temp/non-python PYTHONPATH targets MUST still deny
+            for bad in (
+                'PYTHONPATH=/home/fgy/.ssh python3 -c "print(1)"',
+                'PYTHONPATH=/home/fgy/.gemini/config python3 -c "print(1)"',
+                'PYTHONPATH=/etc python3 -c "print(1)"',
+                'PYTHONPATH=/tmp/evil python3 -c "print(1)"',
+                'PYTHONPATH=/home/fgy/workspaces/a agy-guard uninstall',
+                'PYTHONPATH=/home/fgy/workspaces/a sh -c "id"',
+            ):
+                self.assertEqual(eng.decide_command(bad, "/home/fgy/workspaces/a").decision, "deny", f"Expected deny for: {bad}")
+
     def test_relaxed_for_loop_literal_expansion_and_ssh_env_boundary(self):
         # 1. Exact GPU venv loop pattern: all literal python paths
         loop_ok = (

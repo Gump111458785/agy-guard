@@ -998,8 +998,7 @@ class Engine:
                 if (
                     name == "PYTHONPATH"
                     and self.cfg.get("access_profile") == "relaxed"
-                    and s.words
-                    and self._basename(self._static(s.words[0]) or "") in ("python", "python2", "python3", "pytest")
+                    and self._is_python_invocation_words(s.words)
                     and self._is_safe_scoped_pythonpath(w, cwd)
                 ):
                     continue
@@ -1011,8 +1010,25 @@ class Engine:
             return None
         return self._check_cmd(s.words, e, s)
 
+    def _is_python_invocation_words(self, words: list[Word]) -> bool:
+        """True for python/ML runners or launcher wrappers (e.g. fgy-gpu) invoking python."""
+        if not words:
+            return False
+        base0 = self._basename(self._static(words[0]) or "")
+        if not base0 or base0 in self.deny_cmds or base0 in SHELLS or base0 in ("agy-guard", "agy", "antigravity", "antigravity-cli"):
+            return False
+        py_runners = {"python", "python2", "python3", "pytest", "torchrun", "accelerate", "deepspeed", "vllm", "uv"}
+        if base0 in py_runners:
+            return True
+        # Allow a wrapper script (like fgy-gpu) ONLY when an explicit python/pytest binary appears right after it
+        for w in words[1:5]:
+            st = self._static(w)
+            if st and self._basename(st) in py_runners:
+                return True
+        return False
+
     def _is_safe_scoped_pythonpath(self, w: Word, cwd: str | None) -> bool:
-        """Allow single-command PYTHONPATH=<safe project subdir> in relaxed mode only."""
+        """Allow single-command PYTHONPATH=<safe project/workspace dir> in relaxed mode only."""
         raw_val = self._static(w)
         if not raw_val or "=" not in raw_val:
             return False
@@ -1025,10 +1041,10 @@ class Engine:
             if ".." in seg.split("/") or seg.startswith("~"):
                 return False
             if seg.startswith("/"):
-                if not cwd:
-                    return False
                 rp, tags = self._tags(seg, cwd)
-                if "inside_ws" not in tags or "gate_internal" in tags or "credential" in tags or "system_write" in tags:
+                if "gate_internal" in tags or "credential" in tags or "system_write" in tags or "device" in tags or "scratch" in tags:
+                    return False
+                if "inside_ws" not in tags and "home" not in tags:
                     return False
             else:
                 if cwd:
